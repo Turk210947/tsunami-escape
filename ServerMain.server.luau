@@ -2,14 +2,16 @@
 --[[
 	+1 Speed Tsunami Escape — ServerMain.server.luau
 	Place in: ServerScriptService
-	100% procedural map, speed loop, orbs, tsunami system, rebirth trails, and NPC rival bots.
-	Zero external Asset IDs. Modern Luau only.
+	100% procedural map, per-player speed orbs, anti-tunneling swept tsunami collision,
+	authoritative single-source respawn, 2-phase bunker-aware rival bots,
+	Player.Presence readiness, and RTBF-compliant DataStore persistence.
 ]]
 
+local DataStoreService = game:GetService("DataStoreService")
+local Lighting = game:GetService("Lighting")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local Lighting = game:GetService("Lighting")
 
 --------------------------------------------------------------------------------
 -- CONSTANTS & CONFIGURATION
@@ -33,11 +35,15 @@ local TSUNAMI_WARNING_TIME = 4
 local TSUNAMI_START_Z = -1250
 local TSUNAMI_END_Z = 20
 local TSUNAMI_HALF_THICKNESS = 10
+local SWEEP_RECOVERY_TIME = 1.2
 
 local BUNKER_Z_POSITIONS = { -180, -360, -540, -720, -900, -1080 }
 local BUNKER_Z_SPAN = 24
 local BUNKER_HALF_Z = BUNKER_Z_SPAN / 2 -- 12
 local BUNKER_WIDTH = 12
+
+local DATASTORE_NAME = "TsunamiEscape_PlayerData_v1"
+local AUTOSAVE_INTERVAL = 90
 
 type ZoneDef = {
 	name: string,
@@ -163,6 +169,7 @@ type BunkerBounds = {
 local SAFE_BUNKERS: { BunkerBounds } = {}
 
 type OrbData = {
+	id: number,
 	part: Part,
 	ring: Part,
 	light: PointLight,
@@ -171,8 +178,6 @@ type OrbData = {
 	baseValue: number,
 	color: Color3,
 	phase: number,
-	active: boolean,
-	respawnAt: number,
 }
 
 local SPEED_ORBS: { OrbData } = {}
@@ -184,11 +189,112 @@ type PlayerState = {
 	lastPos: Vector3?,
 	distAccum: number,
 	isSwept: boolean,
+	sweepToken: number,
 	finishCooldown: boolean,
 	currentZoneIndex: number,
+	orbCooldowns: { [number]: number },
+	dataLoaded: boolean,
+	isReady: boolean,
 }
 
 local playerStates: { [Player]: PlayerState } = {}
+
+--------------------------------------------------------------------------------
+-- RTBF-COMPLIANT DATASTORE PERSISTENCE (WITH GRACEFUL STUDIO FALLBACK)
+--------------------------------------------------------------------------------
+local playerDataStore: GlobalDataStore? = nil
+local dataStoreAvailable = true
+local dataStoreWarned = false
+
+do
+	local ok, storeOrErr = pcall(function()
+		return DataStoreService:GetDataStore(DATASTORE_NAME)
+	end)
+	if ok and storeOrErr then
+		playerDataStore = storeOrErr :: GlobalDataStore
+	else
+		dataStoreAvailable = false
+	end
+end
+
+local function markDataStoreUnavailable(reason: string)
+	dataStoreAvailable = false
+	if not dataStoreWarned then
+		dataStoreWarned = true
+		print("[TsunamiEscape] DataStore unavailable in this environment (using session-only fallback): " .. reason)
+	end
+end
+
+local function getDataKey(userId: number): string
+	return "User_" .. tostring(userId)
+end
+
+local function loadPlayerData(player: Player, state: PlayerState)
+	if not dataStoreAvailable or not playerDataStore then
+		state.dataLoaded = true
+		return
+	end
+
+	local key = getDataKey(player.UserId)
+	local ok, result = pcall(function()
+		return (playerDataStore :: GlobalDataStore):GetAsync(key)
+	end)
+
+	if not ok then
+		markDataStoreUnavailable(tostring(result))
+		state.dataLoaded = true
+		return
+	end
+
+	if playerStates[player] ~= state or not player.Parent then
+		return
+	end
+
+	if typeof(result) == "table" then
+		local savedSpeed = tonumber(result.Speed)
+		local savedWins = tonumber(result.Wins)
+		local savedRebirths = tonumber(result.Rebirths)
+		if savedSpeed and savedSpeed > state.speed.Value then
+			state.speed.Value = math.floor(math.max(0, savedSpeed))
+		end
+		if savedWins and savedWins > state.wins.Value then
+			state.wins.Value = math.floor(math.max(0, savedWins))
+		end
+		if savedRebirths and savedRebirths > state.rebirths.Value then
+			state.rebirths.Value = math.floor(math.max(0, savedRebirths))
+		end
+	end
+
+	state.dataLoaded = true
+end
+
+local function savePlayerData(player: Player, state: PlayerState)
+	if not dataStoreAvailable or not playerDataStore or not state.dataLoaded then
+		return
+	end
+
+	local userId = player.UserId
+	if userId <= 0 then
+		return
+	end
+
+	local snapshot = {
+		Speed = state.speed.Value,
+		Wins = state.wins.Value,
+		Rebirths = state.rebirths.Value,
+	}
+	local key = getDataKey(userId)
+
+	local ok, err = pcall(function()
+		(playerDataStore :: GlobalDataStore):UpdateAsync(key, function(_oldData: any)
+			return snapshot, { userId }
+		end)
+	end)
+
+	if not ok then
+		markDataStoreUnavailable(tostring(err))
+	end
+end
 
 --------------------------------------------------------------------------------
 -- HELPER UTILITIES
@@ -285,6 +391,17 @@ local function getZoneIndexForZ(z: number): number
 	return 1
 end
 
+local function isPlayerConnected(player: Player): boolean
+	local ok, connected = pcall(function()
+		local presence = (player :: any).Presence
+		if presence == nil then
+			return true
+		end
+		return presence == Enum.PlayerPresence.Connected
+	end)
+	return if ok then connected else true
+end
+
 --------------------------------------------------------------------------------
 -- NETWORKING SETUP
 --------------------------------------------------------------------------------
@@ -320,7 +437,7 @@ workspace:SetAttribute("TsunamiColor", Color3.fromRGB(0, 145, 255))
 --------------------------------------------------------------------------------
 local function setupLighting()
 	Lighting.ClockTime = 13.5
-	Lighting.Brightness = 2.3
+	Lighting.Brightness = 2.15
 	Lighting.Ambient = Color3.fromRGB(70, 90, 125)
 	Lighting.OutdoorAmbient = Color3.fromRGB(125, 155, 195)
 	Lighting.GlobalShadows = true
@@ -339,18 +456,19 @@ local function setupLighting()
 	atmo.Offset = 0.25
 	atmo.Color = Color3.fromRGB(150, 210, 255)
 	atmo.Decay = Color3.fromRGB(70, 125, 200)
-	atmo.Glare = 0.2
-	atmo.Haze = 0.6
+	atmo.Glare = 0.15
+	atmo.Haze = 0.55
 	atmo.Parent = Lighting
 
+	-- Toned-down Bloom so neon accents look crisp without washing out the track ahead
 	local bloom = Instance.new("BloomEffect")
-	bloom.Intensity = 0.45
-	bloom.Size = 22
-	bloom.Threshold = 1.05
+	bloom.Intensity = 0.20
+	bloom.Size = 18
+	bloom.Threshold = 1.45
 	bloom.Parent = Lighting
 
 	local cc = Instance.new("ColorCorrectionEffect")
-	cc.Saturation = 0.18
+	cc.Saturation = 0.16
 	cc.Contrast = 0.08
 	cc.Parent = Lighting
 end
@@ -403,24 +521,65 @@ local function buildWorld()
 		name = "SpawnPlatform",
 		size = Vector3.new(48, 2, 40),
 		position = Vector3.new(0, TRACK_Y, 15),
-		color = Color3.fromRGB(30, 38, 56),
+		color = Color3.fromRGB(26, 34, 52),
 		material = Enum.Material.SmoothPlastic,
 		parent = spawnFolder,
 	})
 
-	-- Glowing green border around Spawn Safe Platform
-	local greenNeon = Color3.fromRGB(50, 255, 125)
-	makePart({ name = "BorderBack", size = Vector3.new(48, 0.5, 1.2), position = Vector3.new(0, FLOOR_TOP_Y + 0.15, 34.4), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
-	makePart({ name = "BorderFront", size = Vector3.new(48, 0.4, 1.2), position = Vector3.new(0, FLOOR_TOP_Y + 0.08, -4.4), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
-	makePart({ name = "BorderLeft", size = Vector3.new(1.2, 0.5, 40), position = Vector3.new(-23.4, FLOOR_TOP_Y + 0.15, 15), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
-	makePart({ name = "BorderRight", size = Vector3.new(1.2, 0.5, 40), position = Vector3.new(23.4, FLOOR_TOP_Y + 0.15, 15), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
+	-- Crisp glowing green border around Spawn Safe Platform (balanced brightness)
+	local greenNeon = Color3.fromRGB(45, 225, 130)
+	local gateMetal = Color3.fromRGB(28, 38, 58)
+	makePart({ name = "BorderBack", size = Vector3.new(48, 0.4, 0.9), position = Vector3.new(0, FLOOR_TOP_Y + 0.12, 34.5), color = greenNeon, material = Enum.Material.Neon, transparency = 0.15, canCollide = false, parent = spawnFolder })
+	makePart({ name = "BorderFront", size = Vector3.new(48, 0.35, 0.9), position = Vector3.new(0, FLOOR_TOP_Y + 0.08, -4.5), color = greenNeon, material = Enum.Material.Neon, transparency = 0.15, canCollide = false, parent = spawnFolder })
+	makePart({ name = "BorderLeft", size = Vector3.new(0.9, 0.4, 40), position = Vector3.new(-23.5, FLOOR_TOP_Y + 0.12, 15), color = greenNeon, material = Enum.Material.Neon, transparency = 0.15, canCollide = false, parent = spawnFolder })
+	makePart({ name = "BorderRight", size = Vector3.new(0.9, 0.4, 40), position = Vector3.new(23.5, FLOOR_TOP_Y + 0.12, 15), color = greenNeon, material = Enum.Material.Neon, transparency = 0.15, canCollide = false, parent = spawnFolder })
 
-	-- Visual spawn pad ring
+	-- Subtle spawn pad ring (no bloom blowout on the floor)
 	makePart({
 		name = "SpawnPadGlow",
-		size = Vector3.new(14, 0.15, 14),
-		position = Vector3.new(0, FLOOR_TOP_Y + 0.05, 15),
-		color = Color3.fromRGB(45, 255, 145),
+		size = Vector3.new(13, 0.12, 13),
+		position = Vector3.new(0, FLOOR_TOP_Y + 0.04, 15),
+		color = Color3.fromRGB(36, 195, 120),
+		material = Enum.Material.SmoothPlastic,
+		transparency = 0.35,
+		canCollide = false,
+		parent = spawnFolder,
+	})
+	makePart({
+		name = "SpawnPadRimN",
+		size = Vector3.new(13.6, 0.14, 0.45),
+		position = Vector3.new(0, FLOOR_TOP_Y + 0.06, 8.5),
+		color = greenNeon,
+		material = Enum.Material.Neon,
+		transparency = 0.25,
+		canCollide = false,
+		parent = spawnFolder,
+	})
+	makePart({
+		name = "SpawnPadRimS",
+		size = Vector3.new(13.6, 0.14, 0.45),
+		position = Vector3.new(0, FLOOR_TOP_Y + 0.06, 21.5),
+		color = greenNeon,
+		material = Enum.Material.Neon,
+		transparency = 0.25,
+		canCollide = false,
+		parent = spawnFolder,
+	})
+	makePart({
+		name = "SpawnPadRimW",
+		size = Vector3.new(0.45, 0.14, 13.6),
+		position = Vector3.new(-6.5, FLOOR_TOP_Y + 0.06, 15),
+		color = greenNeon,
+		material = Enum.Material.Neon,
+		transparency = 0.25,
+		canCollide = false,
+		parent = spawnFolder,
+	})
+	makePart({
+		name = "SpawnPadRimE",
+		size = Vector3.new(0.45, 0.14, 13.6),
+		position = Vector3.new(6.5, FLOOR_TOP_Y + 0.06, 15),
+		color = greenNeon,
 		material = Enum.Material.Neon,
 		transparency = 0.25,
 		canCollide = false,
@@ -440,11 +599,14 @@ local function buildWorld()
 	spawnLoc.Duration = 0
 	spawnLoc.Parent = spawnFolder
 
-	-- Start Gate Arch at Z = -5
-	makePart({ name = "StartPostL", size = Vector3.new(2, 18, 2), position = Vector3.new(-21, FLOOR_TOP_Y + 9, -5), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
-	makePart({ name = "StartPostR", size = Vector3.new(2, 18, 2), position = Vector3.new(21, FLOOR_TOP_Y + 9, -5), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
-	local startTop = makePart({ name = "StartBeam", size = Vector3.new(44, 2.5, 2.5), position = Vector3.new(0, FLOOR_TOP_Y + 18, -5), color = greenNeon, material = Enum.Material.Neon, canCollide = false, parent = spawnFolder })
-	makeBillboard(startTop, "SAFE ZONE  |  RUN FORWARD!", Color3.fromRGB(160, 255, 195), Vector2.new(28, 5), Vector3.new(0, 4.5, 0), 320)
+	-- Start Gate Arch at Z = -5 (dark metallic pillars + clean neon accent strips)
+	makePart({ name = "StartPostL", size = Vector3.new(2.2, 18, 2.2), position = Vector3.new(-21.2, FLOOR_TOP_Y + 9, -5), color = gateMetal, material = Enum.Material.Metal, canCollide = false, parent = spawnFolder })
+	makePart({ name = "StartPostR", size = Vector3.new(2.2, 18, 2.2), position = Vector3.new(21.2, FLOOR_TOP_Y + 9, -5), color = gateMetal, material = Enum.Material.Metal, canCollide = false, parent = spawnFolder })
+	makePart({ name = "StartAccentL", size = Vector3.new(0.45, 17.6, 0.45), position = Vector3.new(-20.0, FLOOR_TOP_Y + 9, -4.1), color = greenNeon, material = Enum.Material.Neon, transparency = 0.12, canCollide = false, parent = spawnFolder })
+	makePart({ name = "StartAccentR", size = Vector3.new(0.45, 17.6, 0.45), position = Vector3.new(20.0, FLOOR_TOP_Y + 9, -4.1), color = greenNeon, material = Enum.Material.Neon, transparency = 0.12, canCollide = false, parent = spawnFolder })
+	local startTop = makePart({ name = "StartBeam", size = Vector3.new(44.5, 2.4, 2.4), position = Vector3.new(0, FLOOR_TOP_Y + 18, -5), color = gateMetal, material = Enum.Material.Metal, canCollide = false, parent = spawnFolder })
+	makePart({ name = "StartBeamGlow", size = Vector3.new(43.5, 0.45, 0.5), position = Vector3.new(0, FLOOR_TOP_Y + 16.9, -3.7), color = greenNeon, material = Enum.Material.Neon, transparency = 0.12, canCollide = false, parent = spawnFolder })
+	makeBillboard(startTop, "SAFE ZONE  |  RUN FORWARD!", Color3.fromRGB(160, 255, 195), Vector2.new(26, 4.4), Vector3.new(0, 3.8, 0), 320)
 
 	-- Invisible Spawn Platform guardrails (keeps players on platform cleanly)
 	makePart({ name = "SpawnRailBack", size = Vector3.new(49, 24, 1), position = Vector3.new(0, FLOOR_TOP_Y + 12, 35.5), color = Color3.new(1, 1, 1), transparency = 1, canCollide = true, parent = spawnFolder })
@@ -453,7 +615,7 @@ local function buildWorld()
 	makePart({ name = "SpawnShoulderL", size = Vector3.new(4.5, 24, 1), position = Vector3.new(-22.25, FLOOR_TOP_Y + 12, -5.5), color = Color3.new(1, 1, 1), transparency = 1, canCollide = true, parent = spawnFolder })
 	makePart({ name = "SpawnShoulderR", size = Vector3.new(4.5, 24, 1), position = Vector3.new(22.25, FLOOR_TOP_Y + 12, -5.5), color = Color3.new(1, 1, 1), transparency = 1, canCollide = true, parent = spawnFolder })
 
-	-- 3. Main Track: Colorful Keyboard / Tile Strips from Z = -5 to Z = -1200 (Spawn covers Z = 0..-5 at same Y = 20)
+	-- 3. Main Track: Colorful Keyboard / Tile Strips from Z = -5 to Z = -1200
 	local trackFolder = Instance.new("Folder")
 	trackFolder.Name = "MainTrack"
 	trackFolder.Parent = mapFolder
@@ -461,7 +623,6 @@ local function buildWorld()
 	local stripLength = 10
 	local stripIndex = 0
 
-	-- 5-stud connecting strip from Z = -5 to -10 so remaining 10-stud strips align on exact multiples of 10
 	local function buildTrackStrip(zStart: number, zEnd: number, idx: number)
 		local len = math.abs(zEnd - zStart)
 		local midZ = (zStart + zEnd) / 2
@@ -470,7 +631,6 @@ local function buildWorld()
 
 		local isEven = (idx % 2 == 0)
 		local tileColor = if isEven then zone.primary else zone.secondary
-		-- Blend slightly toward deep slate so neon accents pop crisply
 		local richColor = tileColor:Lerp(Color3.fromRGB(22, 26, 40), if isEven then 0.25 else 0.45)
 
 		makePart({
@@ -486,10 +646,11 @@ local function buildWorld()
 		if isEven then
 			makePart({
 				name = "Fret_" .. tostring(idx),
-				size = Vector3.new(TRACK_WIDTH - 2, 0.14, 0.7),
+				size = Vector3.new(TRACK_WIDTH - 2, 0.14, 0.6),
 				position = Vector3.new(0, FLOOR_TOP_Y + 0.02, zStart),
 				color = zone.accent,
 				material = Enum.Material.Neon,
+				transparency = 0.2,
 				canCollide = false,
 				parent = trackFolder,
 			})
@@ -498,11 +659,11 @@ local function buildWorld()
 		-- Center speed dash marker
 		makePart({
 			name = "Dash_" .. tostring(idx),
-			size = Vector3.new(1.1, 0.12, len * 0.45),
+			size = Vector3.new(1.0, 0.12, len * 0.45),
 			position = Vector3.new(0, FLOOR_TOP_Y + 0.03, midZ),
 			color = zone.accent,
 			material = Enum.Material.Neon,
-			transparency = 0.2,
+			transparency = 0.3,
 			canCollide = false,
 			parent = trackFolder,
 		})
@@ -524,10 +685,11 @@ local function buildWorld()
 		for _, side in ipairs({ -1, 1 }) do
 			makePart({
 				name = "NeonTrim_" .. i .. "_" .. side,
-				size = Vector3.new(0.8, 0.45, len),
-				position = Vector3.new(side * (TRACK_HALF_W - 0.4), FLOOR_TOP_Y + 0.15, midZ),
+				size = Vector3.new(0.75, 0.4, len),
+				position = Vector3.new(side * (TRACK_HALF_W - 0.38), FLOOR_TOP_Y + 0.14, midZ),
 				color = zone.primary,
 				material = Enum.Material.Neon,
+				transparency = 0.15,
 				canCollide = false,
 				parent = trackFolder,
 			})
@@ -566,6 +728,7 @@ local function buildWorld()
 			position = Vector3.new(-21.2, FLOOR_TOP_Y + archHeight / 2, zPos),
 			color = archColor,
 			material = Enum.Material.Neon,
+			transparency = 0.1,
 			canCollide = false,
 			parent = archFolder,
 		})
@@ -575,6 +738,7 @@ local function buildWorld()
 			position = Vector3.new(21.2, FLOOR_TOP_Y + archHeight / 2, zPos),
 			color = archColor,
 			material = Enum.Material.Neon,
+			transparency = 0.1,
 			canCollide = false,
 			parent = archFolder,
 		})
@@ -584,6 +748,7 @@ local function buildWorld()
 			position = Vector3.new(0, FLOOR_TOP_Y + archHeight, zPos),
 			color = archColor,
 			material = Enum.Material.Neon,
+			transparency = 0.1,
 			canCollide = false,
 			parent = archFolder,
 		})
@@ -613,6 +778,7 @@ local function buildWorld()
 		position = Vector3.new(0, FLOOR_TOP_Y + 0.06, -1195),
 		color = Color3.fromRGB(255, 230, 80),
 		material = Enum.Material.Neon,
+		transparency = 0.15,
 		canCollide = false,
 		parent = finishFolder,
 	})
@@ -627,7 +793,7 @@ local function buildWorld()
 	bunkerFolder.Parent = mapFolder
 	table.clear(SAFE_BUNKERS)
 
-	local bunkerNeon = Color3.fromRGB(40, 255, 115)
+	local bunkerNeon = Color3.fromRGB(40, 235, 115)
 	local bunkerWallColor = Color3.fromRGB(28, 38, 52)
 	local bunkerHeight = 14
 
@@ -637,7 +803,6 @@ local function buildWorld()
 			local entranceX = side * TRACK_HALF_W -- -20 or +20
 			local outerX = side * (TRACK_HALF_W + BUNKER_WIDTH + 0.5) -- -32.5 or +32.5
 
-			-- Store exact AABB with 0.5-stud doorway forgiveness
 			local bounds: BunkerBounds = {
 				minX = if side == -1 then -33 else 19.5,
 				maxX = if side == -1 then -19.5 else 33,
@@ -649,7 +814,6 @@ local function buildWorld()
 			}
 			table.insert(SAFE_BUNKERS, bounds)
 
-			-- Solid floor flush with track
 			makePart({
 				name = "BunkerFloor_" .. idx .. "_" .. side,
 				size = Vector3.new(BUNKER_WIDTH, 2, BUNKER_Z_SPAN),
@@ -659,19 +823,17 @@ local function buildWorld()
 				parent = bunkerFolder,
 			})
 
-			-- Glowing green floor pad
 			makePart({
 				name = "BunkerGlow_" .. idx .. "_" .. side,
 				size = Vector3.new(BUNKER_WIDTH - 1.5, 0.14, BUNKER_Z_SPAN - 1.5),
 				position = Vector3.new(centerX, FLOOR_TOP_Y + 0.05, bZ),
 				color = bunkerNeon,
 				material = Enum.Material.Neon,
-				transparency = 0.25,
+				transparency = 0.4,
 				canCollide = false,
 				parent = bunkerFolder,
 			})
 
-			-- Outer back wall & two Z-shield walls + reinforced roof
 			makePart({
 				name = "BunkerOuterWall",
 				size = Vector3.new(1, bunkerHeight, BUNKER_Z_SPAN + 1),
@@ -706,13 +868,13 @@ local function buildWorld()
 				parent = bunkerFolder,
 			})
 
-			-- Bright Green Neon Entrance Arch (CanCollide = false so fast runners never snag)
 			makePart({
 				name = "ArchPostA",
 				size = Vector3.new(1.2, bunkerHeight, 1.2),
 				position = Vector3.new(entranceX, FLOOR_TOP_Y + bunkerHeight / 2, bZ + BUNKER_HALF_Z - 0.6),
 				color = bunkerNeon,
 				material = Enum.Material.Neon,
+				transparency = 0.15,
 				canCollide = false,
 				parent = bunkerFolder,
 			})
@@ -722,6 +884,7 @@ local function buildWorld()
 				position = Vector3.new(entranceX, FLOOR_TOP_Y + bunkerHeight / 2, bZ - BUNKER_HALF_Z + 0.6),
 				color = bunkerNeon,
 				material = Enum.Material.Neon,
+				transparency = 0.15,
 				canCollide = false,
 				parent = bunkerFolder,
 			})
@@ -731,6 +894,7 @@ local function buildWorld()
 				position = Vector3.new(entranceX, FLOOR_TOP_Y + bunkerHeight, bZ),
 				color = bunkerNeon,
 				material = Enum.Material.Neon,
+				transparency = 0.15,
 				canCollide = false,
 				parent = bunkerFolder,
 			})
@@ -747,8 +911,8 @@ local function buildWorld()
 	local function buildRailSide(xPos: number)
 		local cursorZ = -5
 		for _, bZ in ipairs(BUNKER_Z_POSITIONS) do
-			local gapStartZ = bZ + BUNKER_HALF_Z -- closer to 0
-			local gapEndZ = bZ - BUNKER_HALF_Z   -- closer to -1200
+			local gapStartZ = bZ + BUNKER_HALF_Z
+			local gapEndZ = bZ - BUNKER_HALF_Z
 			local segLen = cursorZ - gapStartZ
 			if segLen > 0.5 then
 				makePart({
@@ -763,7 +927,6 @@ local function buildWorld()
 			end
 			cursorZ = gapEndZ
 		end
-		-- Final segment from last bunker to finish (-1200)
 		local finalLen = cursorZ - (-TRACK_LENGTH)
 		if finalLen > 0.5 then
 			makePart({
@@ -783,7 +946,7 @@ local function buildWorld()
 end
 
 --------------------------------------------------------------------------------
--- COLLECTIBLE SPEED ORBS
+-- COLLECTIBLE SPEED ORBS (PER-PLAYER COOLDOWN)
 --------------------------------------------------------------------------------
 local function buildSpeedOrbs()
 	local orbFolder = Instance.new("Folder")
@@ -816,6 +979,7 @@ local function buildSpeedOrbs()
 			canCollide = false,
 			parent = orbFolder,
 		})
+		orbPart:SetAttribute("OrbId", orbIdx)
 
 		local ringPart = makePart({
 			name = "OrbHalo_" .. tostring(orbIdx),
@@ -828,16 +992,18 @@ local function buildSpeedOrbs()
 			canCollide = false,
 			parent = orbFolder,
 		})
+		ringPart:SetAttribute("OrbId", orbIdx)
 
 		local light = Instance.new("PointLight")
 		light.Color = orbColor
 		light.Range = 14
-		light.Brightness = 1.8
+		light.Brightness = 1.6
 		light.Parent = orbPart
 
 		local bb = makeBillboard(orbPart, "+" .. tostring(zone.orbValue), orbColor, Vector2.new(5.5, 2.6), Vector3.new(0, 2.7, 0), 140)
 
 		table.insert(SPEED_ORBS, {
+			id = orbIdx,
 			part = orbPart,
 			ring = ringPart,
 			light = light,
@@ -846,8 +1012,6 @@ local function buildSpeedOrbs()
 			baseValue = zone.orbValue,
 			color = orbColor,
 			phase = orbIdx * 0.65,
-			active = true,
-			respawnAt = 0,
 		})
 	end
 end
@@ -864,7 +1028,6 @@ local function applyRebirthTrail(character: Model, rebirthCount: number)
 		return
 	end
 
-	-- Remove existing trail/attachments so upgrades replace cleanly
 	for _, name in ipairs({ "RebirthTrail", "RebirthTrailTop", "RebirthTrailBottom" }) do
 		local old = hrp:FindFirstChild(name)
 		if old then
@@ -901,7 +1064,6 @@ local function applyRebirthTrail(character: Model, rebirthCount: number)
 	})
 
 	if rebirthCount >= 6 then
-		-- Prismatic rainbow trail for high rebirths
 		trail.Color = ColorSequence.new({
 			ColorSequenceKeypoint.new(0, Color3.fromRGB(0, 255, 220)),
 			ColorSequenceKeypoint.new(0.33, Color3.fromRGB(255, 215, 45)),
@@ -917,7 +1079,7 @@ local function applyRebirthTrail(character: Model, rebirthCount: number)
 end
 
 --------------------------------------------------------------------------------
--- PLAYER LIFECYCLE & REBIRTH HANDLER
+-- PLAYER LIFECYCLE, PRESENCE READINESS & REBIRTH HANDLER
 --------------------------------------------------------------------------------
 local function setupCharacter(player: Player, character: Model)
 	local state = playerStates[player]
@@ -931,10 +1093,13 @@ local function setupCharacter(player: Player, character: Model)
 		return
 	end
 
+	state.sweepToken += 1
 	state.isSwept = false
 	state.finishCooldown = false
 	state.distAccum = 0
 	state.currentZoneIndex = 1
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
 	hrp.CFrame = CFrame.new(SPAWN_POS)
 	state.lastPos = SPAWN_POS
 	humanoid.WalkSpeed = getWalkSpeedForScore(state.speed.Value)
@@ -964,16 +1129,51 @@ local function onPlayerAdded(player: Player)
 	rebirthsVal.Value = 0
 	rebirthsVal.Parent = leaderstats
 
-	playerStates[player] = {
+	local state: PlayerState = {
 		speed = speedVal,
 		wins = winsVal,
 		rebirths = rebirthsVal,
 		lastPos = nil,
 		distAccum = 0,
 		isSwept = false,
+		sweepToken = 0,
 		finishCooldown = false,
 		currentZoneIndex = 1,
+		orbCooldowns = {},
+		dataLoaded = false,
+		isReady = isPlayerConnected(player),
 	}
+	playerStates[player] = state
+
+	-- Respect Player.Presence (pre-roll ads / loading) before enabling active gameplay tracking
+	if not state.isReady then
+		task.spawn(function()
+			local ok, signal = pcall(function()
+				return player:GetPropertyChangedSignal("Presence")
+			end)
+			if ok and signal then
+				while player.Parent and playerStates[player] == state and not isPlayerConnected(player) do
+					signal:Wait()
+				end
+			end
+			if player.Parent and playerStates[player] == state then
+				state.isReady = true
+				if player.Character then
+					setupCharacter(player, player.Character)
+				end
+			end
+		end)
+	end
+
+	-- Load persisted stats asynchronously
+	task.spawn(function()
+		loadPlayerData(player, state)
+		if player.Parent and playerStates[player] == state and player.Character then
+			if state.rebirths.Value > 0 then
+				applyRebirthTrail(player.Character, state.rebirths.Value)
+			end
+		end
+	end)
 
 	player.CharacterAdded:Connect(function(char)
 		task.defer(function()
@@ -987,12 +1187,16 @@ local function onPlayerAdded(player: Player)
 end
 
 local function onPlayerRemoving(player: Player)
-	playerStates[player] = nil
+	local state = playerStates[player]
+	if state then
+		savePlayerData(player, state)
+		playerStates[player] = nil
+	end
 end
 
 RebirthRequest.OnServerEvent:Connect(function(player: Player)
 	local state = playerStates[player]
-	if not state then
+	if not state or not state.isReady then
 		return
 	end
 
@@ -1016,6 +1220,8 @@ RebirthRequest.OnServerEvent:Connect(function(player: Player)
 		multiplier = 1 + state.rebirths.Value,
 		trailColor = REBIRTH_TRAIL_COLORS[colorIdx],
 	})
+
+	task.spawn(savePlayerData, player, state)
 end)
 
 --------------------------------------------------------------------------------
@@ -1028,6 +1234,7 @@ type ActiveWave = {
 	innerWall: Part,
 	foamCrest: Part,
 	baseFoam: Part,
+	prevZ: number,
 	currentZ: number,
 }
 
@@ -1088,7 +1295,7 @@ local function spawnTsunamiVisual(waveType: WaveType): ActiveWave
 	local light = Instance.new("PointLight")
 	light.Color = waveType.color
 	light.Range = 60
-	light.Brightness = 3
+	light.Brightness = 2.6
 	light.Parent = mainWall
 
 	return {
@@ -1098,6 +1305,7 @@ local function spawnTsunamiVisual(waveType: WaveType): ActiveWave
 		innerWall = innerWall,
 		foamCrest = foamCrest,
 		baseFoam = baseFoam,
+		prevZ = TSUNAMI_START_Z,
 		currentZ = TSUNAMI_START_Z,
 	}
 end
@@ -1114,26 +1322,22 @@ local function updateTsunamiVisual(wave: ActiveWave, elapsedClock: number)
 	wave.baseFoam.CFrame = CFrame.new(0, baseY + 1.4 + math.abs(bob) * 0.4, z + 9.5)
 end
 
-local function sweepPlayer(player: Player, state: PlayerState, hrp: BasePart, humanoid: Humanoid, waveType: WaveType)
+local function sweepPlayer(player: Player, state: PlayerState, _hrp: BasePart, humanoid: Humanoid, waveType: WaveType)
 	state.isSwept = true
+	state.sweepToken += 1
+	local myToken = state.sweepToken
 	humanoid.PlatformStand = true
 
-	-- Apply knockback impulse (server + client both apply for guaranteed responsiveness across network ownership)
-	local mass = hrp.AssemblyMass
-	local impulse = Vector3.new(math.random(-14, 14) * mass, 58 * mass, 135 * mass)
-	pcall(function()
-		hrp:ApplyImpulse(impulse)
-		hrp:ApplyAngularImpulse(Vector3.new(math.random(-16, 16) * mass, math.random(-16, 16) * mass, math.random(-16, 16) * mass))
-	end)
-
+	-- Client owns character physics: delegate knockback impulse to client (single source, zero double-launch)
 	GameEvent:FireClient(player, "TsunamiHit", {
 		waveName = waveType.name,
 		waveColor = waveType.color,
+		recoveryTime = SWEEP_RECOVERY_TIME,
 	})
 
-	-- Teleport back to Spawn after 1.2s — player keeps 100% of Speed and Wins
-	task.delay(1.2, function()
-		if not player.Parent then
+	-- Authoritative server teleport back to Spawn after recoveryTime — player keeps 100% of Speed and Wins
+	task.delay(SWEEP_RECOVERY_TIME, function()
+		if not player.Parent or playerStates[player] ~= state or state.sweepToken ~= myToken then
 			return
 		end
 		local char = player.Character
@@ -1185,7 +1389,6 @@ local function startTsunamiLoop()
 				height = waveType.height,
 			})
 
-			-- Wait until Heartbeat finishes sweeping the wave past TSUNAMI_END_Z
 			while activeWave ~= nil do
 				task.wait(0.1)
 			end
@@ -1199,7 +1402,7 @@ local function startTsunamiLoop()
 end
 
 --------------------------------------------------------------------------------
--- LIGHTWEIGHT PROCEDURAL NPC RIVAL BOTS (ZERO HUMANOID OVERHEAD)
+-- LIGHTWEIGHT PROCEDURAL NPC RIVAL BOTS (2-PHASE DOORWAY-ALIGNED BUNKER PATHING)
 --------------------------------------------------------------------------------
 type RivalBot = {
 	name: string,
@@ -1217,6 +1420,7 @@ type RivalBot = {
 	baseSpeed: number,
 	runPhase: number,
 	mode: string, -- "run" | "bunker" | "swept"
+	bunkerPhase: string, -- "none" | "alignZ" | "enter" | "wait" | "exit"
 	targetBunker: BunkerBounds?,
 	sweptVel: Vector3,
 	sweptSpin: Vector3,
@@ -1270,6 +1474,7 @@ local function createRivalBots()
 			baseSpeed = spec.speed,
 			runPhase = i * 1.3,
 			mode = "run",
+			bunkerPhase = "none",
 			targetBunker = nil,
 			sweptVel = Vector3.zero,
 			sweptSpin = Vector3.zero,
@@ -1302,7 +1507,6 @@ local function findNearestBunkerForBot(bot: RivalBot): BunkerBounds?
 	local best: BunkerBounds? = nil
 	local bestDist = math.huge
 	for _, b in ipairs(SAFE_BUNKERS) do
-		-- Prefer bunkers slightly ahead or very close behind
 		local dz = math.abs(b.centerZ - bot.z)
 		local dx = math.abs(b.centerX - bot.x)
 		local score = dz + dx * 0.6
@@ -1319,9 +1523,15 @@ local function updateRivalBots(dt: number, wave: ActiveWave?)
 		if not wave then
 			bot.decidedForWave = false
 			if bot.mode == "bunker" then
-				bot.mode = "run"
-				bot.targetBunker = nil
-				bot.targetX = math.random(-14, 14)
+				if bot.bunkerPhase == "alignZ" then
+					bot.mode = "run"
+					bot.bunkerPhase = "none"
+					bot.targetBunker = nil
+					bot.targetX = math.random(-14, 14)
+				elseif bot.bunkerPhase == "enter" or bot.bunkerPhase == "wait" then
+					-- Exit cleanly through the doorway instead of clipping through bunker side walls
+					bot.bunkerPhase = "exit"
+				end
 			end
 		end
 
@@ -1338,6 +1548,7 @@ local function updateRivalBots(dt: number, wave: ActiveWave?)
 
 			if bot.sweptTimer <= 0 then
 				bot.mode = "run"
+				bot.bunkerPhase = "none"
 				bot.x = math.random(-14, 14)
 				bot.y = FLOOR_TOP_Y
 				bot.z = 12
@@ -1352,6 +1563,8 @@ local function updateRivalBots(dt: number, wave: ActiveWave?)
 			local botPos = Vector3.new(bot.x, bot.y + 2, bot.z)
 			if math.abs(bot.z - wave.currentZ) <= TSUNAMI_HALF_THICKNESS and not isInsideSafeBunker(botPos) then
 				bot.mode = "swept"
+				bot.bunkerPhase = "none"
+				bot.targetBunker = nil
 				bot.sweptTimer = 1.45
 				bot.sweptVel = Vector3.new(math.random(-18, 18), 52, wave.waveType.speed * 0.95)
 				bot.sweptSpin = Vector3.new(math.random(5, 10), math.random(-6, 6), math.random(4, 9))
@@ -1367,28 +1580,71 @@ local function updateRivalBots(dt: number, wave: ActiveWave?)
 				if b then
 					bot.mode = "bunker"
 					bot.targetBunker = b
+					bot.bunkerPhase = "alignZ"
 				end
 			end
 		end
 
 		if bot.mode == "bunker" and bot.targetBunker then
 			local b = bot.targetBunker
-			local dx = b.centerX - bot.x
-			local dz = b.centerZ - bot.z
-			local dist = math.sqrt(dx * dx + dz * dz)
 			local moveSpeed = bot.baseSpeed * 1.25
-			if dist > 2.2 then
-				bot.x += (dx / dist) * moveSpeed * dt
-				bot.z += (dz / dist) * moveSpeed * dt
-				bot.runPhase += dt * (moveSpeed * 0.35)
-				local yaw = math.atan2(-dx, -dz)
-				poseBot(bot, yaw, nil)
-			else
-				-- Waiting safely inside bunker
+
+			if bot.bunkerPhase == "alignZ" then
+				-- Phase 1: Move along the open track toward the doorway's Z coordinate (never clip guardrails/walls)
+				local approachX = b.side * 15.5
+				local dx = approachX - bot.x
+				local dz = b.centerZ - bot.z
+				local dist = math.sqrt(dx * dx + dz * dz)
+				if math.abs(dz) > (BUNKER_HALF_Z - 4.0) or dist > 4.0 then
+					local step = math.min(dist, moveSpeed * dt)
+					if dist > 0.01 then
+						bot.x = math.clamp(bot.x + (dx / dist) * step, -17.5, 17.5)
+						bot.z += (dz / dist) * step
+						bot.runPhase += dt * (moveSpeed * 0.35)
+						local yaw = math.atan2(-dx, -dz)
+						poseBot(bot, yaw, nil)
+					end
+				else
+					bot.bunkerPhase = "enter"
+				end
+			elseif bot.bunkerPhase == "enter" then
+				-- Phase 2: Step cleanly through the open bunker doorway into shelter
+				local dx = b.centerX - bot.x
+				local dz = b.centerZ - bot.z
+				local dist = math.sqrt(dx * dx + dz * dz)
+				if dist > 2.2 then
+					local step = math.min(dist, moveSpeed * dt)
+					bot.x += (dx / dist) * step
+					bot.z += (dz / dist) * step
+					bot.runPhase += dt * (moveSpeed * 0.35)
+					local yaw = math.atan2(-dx, -dz)
+					poseBot(bot, yaw, nil)
+				else
+					bot.bunkerPhase = "wait"
+				end
+			elseif bot.bunkerPhase == "wait" then
+				-- Phase 3: Wait safely inside bunker until tsunami passes
 				bot.runPhase = 0
 				poseBot(bot, if b.side == -1 then -math.pi / 2 else math.pi / 2, nil)
 				if not wave or wave.currentZ > bot.z + 24 then
+					bot.bunkerPhase = "exit"
+				end
+			elseif bot.bunkerPhase == "exit" then
+				-- Phase 4: Exit straight out of the doorway back onto the main track
+				local exitX = b.side * 14.5
+				local dx = exitX - bot.x
+				local dz = b.centerZ - bot.z
+				local dist = math.sqrt(dx * dx + dz * dz)
+				if math.abs(bot.x) > 16.5 and dist > 1.5 then
+					local step = math.min(dist, moveSpeed * dt)
+					bot.x += (dx / dist) * step
+					bot.z += (dz / dist) * step
+					bot.runPhase += dt * (moveSpeed * 0.35)
+					local yaw = math.atan2(-dx, -dz)
+					poseBot(bot, yaw, nil)
+				else
 					bot.mode = "run"
+					bot.bunkerPhase = "none"
 					bot.targetBunker = nil
 					bot.targetX = math.random(-13, 13)
 				end
@@ -1408,7 +1664,6 @@ local function updateRivalBots(dt: number, wave: ActiveWave?)
 			poseBot(bot, 0, nil)
 
 			if bot.z <= FINISH_Z then
-				-- Bot reached finish, restart at spawn with slight speed bump
 				bot.z = 12
 				bot.x = math.random(-14, 14)
 				bot.targetX = math.random(-14, 14)
@@ -1427,9 +1682,10 @@ RunService.Heartbeat:Connect(function(dt: number)
 	elapsedTime += dt
 	local now = os.clock()
 
-	-- 1. Update active Tsunami Wave
+	-- 1. Update active Tsunami Wave (tracking prevZ for swept anti-tunneling collision)
 	local wave = activeWave
 	if wave then
+		wave.prevZ = wave.currentZ
 		wave.currentZ += wave.waveType.speed * dt
 		updateTsunamiVisual(wave, elapsedTime)
 		workspace:SetAttribute("TsunamiZ", wave.currentZ)
@@ -1441,24 +1697,19 @@ RunService.Heartbeat:Connect(function(dt: number)
 		end
 	end
 
-	-- 2. Animate & Respawn Speed Orbs
+	-- 2. Animate Speed Orbs (globally visible; per-player visibility handled client-side)
 	for _, orb in ipairs(SPEED_ORBS) do
-		if orb.active then
-			local bobY = math.sin(elapsedTime * 3.2 + orb.phase) * 0.85
-			local pos = orb.basePos + Vector3.new(0, bobY, 0)
-			orb.part.Position = pos
-			orb.ring.CFrame = CFrame.new(pos) * CFrame.Angles(math.rad(65), elapsedTime * 2.5 + orb.phase, math.rad(90))
-		elseif now >= orb.respawnAt then
-			orb.active = true
-			orb.part.Transparency = 0
-			orb.ring.Transparency = 0.35
-			orb.light.Enabled = true
-			orb.billboard.Enabled = true
-		end
+		local bobY = math.sin(elapsedTime * 3.2 + orb.phase) * 0.85
+		local pos = orb.basePos + Vector3.new(0, bobY, 0)
+		orb.part.Position = pos
+		orb.ring.CFrame = CFrame.new(pos) * CFrame.Angles(math.rad(65), elapsedTime * 2.5 + orb.phase, math.rad(90))
 	end
 
-	-- 3. Update Players: +1 Speed, WalkSpeed Scaling, Orbs, Tsunami Collision, Finish Line
+	-- 3. Update Players: +1 Speed, WalkSpeed Scaling, Per-Player Orbs, Swept Tsunami Collision, Finish Line
 	for player, state in pairs(playerStates) do
+		if not state.isReady then
+			continue
+		end
 		local char = player.Character
 		if not char then
 			continue
@@ -1470,6 +1721,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 		end
 
 		local pos = hrp.Position
+		local prevPos = state.lastPos or pos
 
 		-- Smoothly scale WalkSpeed
 		if not state.isSwept then
@@ -1479,8 +1731,8 @@ RunService.Heartbeat:Connect(function(dt: number)
 
 		-- Track horizontal distance moved on the track (Z < -5)
 		if state.lastPos and not state.isSwept then
-			local dx = pos.X - state.lastPos.X
-			local dz = pos.Z - state.lastPos.Z
+			local dx = pos.X - prevPos.X
+			local dz = pos.Z - prevPos.Z
 			local horizDist = math.sqrt(dx * dx + dz * dz)
 			if pos.Z < SPAWN_SAFE_Z and horizDist < 28 then
 				state.distAccum += horizDist
@@ -1492,7 +1744,6 @@ RunService.Heartbeat:Connect(function(dt: number)
 				end
 			end
 		end
-		state.lastPos = pos
 
 		-- Zone entry notification
 		if pos.Z < SPAWN_SAFE_Z and not state.isSwept then
@@ -1509,22 +1760,21 @@ RunService.Heartbeat:Connect(function(dt: number)
 			state.currentZoneIndex = 1
 		end
 
-		-- Speed Orb proximity check (distance < 5)
+		-- Per-Player Speed Orb proximity check (distance < 5)
 		if not state.isSwept then
 			for _, orb in ipairs(SPEED_ORBS) do
-				if orb.active then
+				local readyAt = state.orbCooldowns[orb.id]
+				if not readyAt or now >= readyAt then
 					local dist = (pos - orb.basePos).Magnitude
 					if dist < ORB_COLLECT_RADIUS then
-						orb.active = false
-						orb.respawnAt = now + ORB_RESPAWN_TIME
-						orb.part.Transparency = 1
-						orb.ring.Transparency = 1
-						orb.light.Enabled = false
-						orb.billboard.Enabled = false
+						state.orbCooldowns[orb.id] = now + ORB_RESPAWN_TIME
 
 						local gain = orb.baseValue * (1 + state.rebirths.Value)
 						state.speed.Value += gain
 						GameEvent:FireClient(player, "OrbCollected", {
+							orbId = orb.id,
+							respawnTime = ORB_RESPAWN_TIME,
+							baseValue = orb.baseValue,
 							amount = gain,
 							color = orb.color,
 						})
@@ -1533,11 +1783,19 @@ RunService.Heartbeat:Connect(function(dt: number)
 			end
 		end
 
-		-- Tsunami Wave pure coordinate/AABB collision check
+		-- Swept Anti-Tunneling Tsunami Wave collision check
 		if wave and not state.isSwept then
 			if pos.Z < SPAWN_SAFE_Z and pos.Z > FINISH_Z then
-				if math.abs(pos.Z - wave.currentZ) <= TSUNAMI_HALF_THICKNESS and not isInsideSafeBunker(pos) then
-					sweepPlayer(player, state, hrp, humanoid, wave.waveType)
+				local prevRel = prevPos.Z - wave.prevZ
+				local currRel = pos.Z - wave.currentZ
+				local crossedWave = (prevRel > 0 and currRel < 0) or (prevRel < 0 and currRel > 0)
+				local inThickness = math.abs(currRel) <= TSUNAMI_HALF_THICKNESS or math.abs(prevRel) <= TSUNAMI_HALF_THICKNESS
+
+				if (inThickness or crossedWave) then
+					local midPos = (prevPos + pos) * 0.5
+					if not isInsideSafeBunker(pos) and not isInsideSafeBunker(midPos) then
+						sweepPlayer(player, state, hrp, humanoid, wave.waveType)
+					end
 				end
 			end
 		end
@@ -1552,6 +1810,8 @@ RunService.Heartbeat:Connect(function(dt: number)
 				winsGained = winsGained,
 				totalWins = state.wins.Value,
 			})
+
+			task.spawn(savePlayerData, player, state)
 
 			task.delay(0.35, function()
 				if player.Parent and player.Character then
@@ -1570,16 +1830,43 @@ RunService.Heartbeat:Connect(function(dt: number)
 			end)
 		end
 
-		-- Emergency anti-void safety net (if player somehow falls below Y = 2)
+		-- Emergency anti-void safety net
 		if pos.Y < 2 and not state.isSwept then
 			hrp.AssemblyLinearVelocity = Vector3.zero
 			hrp.CFrame = CFrame.new(SPAWN_POS)
 			state.lastPos = SPAWN_POS
+		else
+			state.lastPos = pos
 		end
 	end
 
 	-- 4. Update NPC Rival Bots
 	updateRivalBots(dt, wave)
+end)
+
+--------------------------------------------------------------------------------
+-- PERIODIC AUTO-SAVE & SHUTDOWN SAVE
+--------------------------------------------------------------------------------
+task.spawn(function()
+	while true do
+		task.wait(AUTOSAVE_INTERVAL)
+		if dataStoreAvailable then
+			for player, state in pairs(playerStates) do
+				if player.Parent then
+					task.spawn(savePlayerData, player, state)
+				end
+			end
+		end
+	end
+end)
+
+game:BindToClose(function()
+	if not dataStoreAvailable then
+		return
+	end
+	for player, state in pairs(playerStates) do
+		savePlayerData(player, state)
+	end
 end)
 
 --------------------------------------------------------------------------------
