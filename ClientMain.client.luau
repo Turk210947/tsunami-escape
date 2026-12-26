@@ -2,9 +2,10 @@
 --[[
 	+1 Speed Tsunami Escape — ClientMain.client.luau
 	Place in: StarterPlayerScripts
-	Responsive cross-platform HUD (Desktop/Mobile/Gamepad via PreferredInput + DeviceSafeInsets),
+	Stylized glossy arcade HUD (Desktop/Mobile/Gamepad via PreferredInput + DeviceSafeInsets),
+	Live Speedometer + Biome Pill, Combo Streak Meter, Screen-Edge Anime Speed Lines,
 	Input Action System Auto-Run + hotkeys, per-player Speed Orb visual cooldowns,
-	modern Roblox Audio API SFX with Mute toggle, dynamic FOV, camera shake, and smooth banners.
+	and modern Roblox Audio API SFX (including Turbo Boost whoosh) with Mute toggle.
 ]]
 
 local Players = game:GetService("Players")
@@ -34,6 +35,14 @@ local SPAWN_SAFE_Z = -5
 local BUNKER_Z_POSITIONS = { -180, -360, -540, -720, -900, -1080 }
 local BUNKER_HALF_Z = 12.5
 
+local BIOMES = {
+	{ startZ = 0, endZ = -250, label = "🌴 MINT BEACH", color = Color3.fromRGB(52, 235, 168) },
+	{ startZ = -250, endZ = -500, label = "🌊 CYAN REEF", color = Color3.fromRGB(0, 215, 255) },
+	{ startZ = -500, endZ = -750, label = "☀️ GOLD SUNSET", color = Color3.fromRGB(255, 200, 35) },
+	{ startZ = -750, endZ = -1000, label = "🌆 MAGENTA NEON", color = Color3.fromRGB(245, 65, 215) },
+	{ startZ = -1000, endZ = -1260, label = "🌋 CRIMSON VOLCANO", color = Color3.fromRGB(255, 55, 80) },
+}
+
 local autoRunEnabled = false
 local isMuted = false
 local isWaveWarning = false
@@ -47,16 +56,19 @@ local activeWaveColor = Color3.fromRGB(0, 145, 255)
 local activeWaveZ = -1250
 
 local hitShakeTime = 0
+local turboBoostUntil = 0
+local comboCount = 0
+local comboExpiresAt = 0
+local comboDuration = 3.0
+
 local lastKnownSpeed = speedStat.Value
 local passivePopupAccum = 0
 local expectedOrbGain = 0
 
--- Touch Auto-Run steer state (active when Touch player taps on-screen steer/brake pills)
 local touchSteerLeft = false
 local touchSteerRight = false
 local touchBrake = false
 
--- Per-player orb visual cooldown tracker (orbId -> restoreClockTime)
 local hiddenOrbs: { [number]: number } = {}
 
 --------------------------------------------------------------------------------
@@ -89,6 +101,18 @@ local function isPlayerInSafeBunker(pos: Vector3): boolean
 	return false
 end
 
+local function getBiomeForZ(z: number): (string, Color3)
+	if z >= SPAWN_SAFE_Z then
+		return "🏝️ SAFE ISLAND", Color3.fromRGB(70, 255, 155)
+	end
+	for _, b in ipairs(BIOMES) do
+		if z <= b.startZ and z >= b.endZ then
+			return b.label, b.color
+		end
+	end
+	return "🏆 VICTORY ISLAND", Color3.fromRGB(255, 220, 60)
+end
+
 local function getPreferredInput(): Enum.PreferredInput
 	local ok, pref = pcall(function()
 		return UserInputService.PreferredInput
@@ -116,11 +140,37 @@ local function addStroke(parent: Instance, color: Color3, thickness: number, tra
 	return s
 end
 
+local function addGlossOverlay(parent: GuiObject, radius: number)
+	local gloss = Instance.new("Frame")
+	gloss.Name = "Gloss"
+	gloss.Size = UDim2.new(1, -4, 0.42, 0)
+	gloss.Position = UDim2.new(0, 2, 0, 2)
+	gloss.BackgroundColor3 = Color3.new(1, 1, 1)
+	gloss.BackgroundTransparency = 0.88
+	gloss.BorderSizePixel = 0
+	gloss.ZIndex = parent.ZIndex
+	gloss.Parent = parent
+	addCorner(gloss, math.max(4, radius - 2))
+end
+
+local function popScale(guiObj: GuiObject)
+	local sc = guiObj:FindFirstChild("PopScale") :: UIScale?
+	if not sc then
+		sc = Instance.new("UIScale")
+		sc.Name = "PopScale"
+		sc.Scale = 1
+		sc.Parent = guiObj
+	end
+	(sc :: UIScale).Scale = 1.1
+	TweenService:Create(sc :: UIScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+end
+
 --------------------------------------------------------------------------------
 -- MODERN ROBLOX AUDIO API SYSTEM (AudioPlayer -> Wire -> AudioFader -> AudioDeviceOutput)
 --------------------------------------------------------------------------------
 local AUDIO_ASSETS = {
 	OrbCollect = { primary = "rbxassetid://93529351909119", fallback = "rbxassetid://2415965014", volume = 0.55, looping = false },
+	TurboBoost = { primary = "rbxassetid://96129949172391", fallback = "rbxassetid://97070717950944", volume = 0.65, looping = false },
 	WarningSiren = { primary = "rbxassetid://82484538649781", fallback = "rbxassetid://82844146352901", volume = 0.42, looping = false },
 	WaveRoar = { primary = "rbxassetid://124100101089791", fallback = "rbxassetid://132575463084009", volume = 0.0, looping = true },
 	WaveHit = { primary = "rbxassetid://132575463084009", fallback = "rbxassetid://124100101089791", volume = 0.72, looping = false },
@@ -174,7 +224,6 @@ do
 
 		audioPlayers[key] = player
 
-		-- Automatic fallback if primary asset fails to become ready within 4 seconds
 		task.delay(4, function()
 			if player.Parent and not player.IsReady and cfg.fallback ~= "" and player.Asset ~= cfg.fallback then
 				player.Asset = cfg.fallback
@@ -236,6 +285,10 @@ local function setLocalOrbVisible(orbId: number, visible: boolean)
 		if bb then
 			bb.Enabled = visible
 		end
+		local pe = orbPart:FindFirstChildOfClass("ParticleEmitter")
+		if pe then
+			pe.Enabled = visible
+		end
 	end
 
 	local haloPart = folder:FindFirstChild("OrbHalo_" .. tostring(orbId))
@@ -245,7 +298,7 @@ local function setLocalOrbVisible(orbId: number, visible: boolean)
 end
 
 --------------------------------------------------------------------------------
--- BUILD RESPONSIVE PROCEDURAL HUD
+-- BUILD STYLIZED GLOSSY ARCADE HUD
 --------------------------------------------------------------------------------
 local existingGui = playerGui:FindFirstChild("TsunamiEscapeHUD")
 if existingGui then
@@ -260,7 +313,7 @@ screenGui.ScreenInsets = Enum.ScreenInsets.DeviceSafeInsets
 screenGui.ClipToDeviceSafeArea = true
 screenGui.Parent = playerGui
 
--- Fullscreen impact flash overlay (for tsunami hits)
+-- Fullscreen impact flash overlay
 local flashOverlay = Instance.new("Frame")
 flashOverlay.Name = "ImpactFlash"
 flashOverlay.Size = UDim2.fromScale(1, 1)
@@ -269,6 +322,38 @@ flashOverlay.BackgroundTransparency = 1
 flashOverlay.BorderSizePixel = 0
 flashOverlay.ZIndex = 20
 flashOverlay.Parent = screenGui
+
+-- Subtle screen-edge anime Speed Lines layer (appears at high speed / Turbo Boost!)
+local speedLinesLayer = Instance.new("Frame")
+speedLinesLayer.Name = "SpeedLinesLayer"
+speedLinesLayer.Size = UDim2.fromScale(1, 1)
+speedLinesLayer.BackgroundTransparency = 1
+speedLinesLayer.ZIndex = 2
+speedLinesLayer.Parent = screenGui
+
+local speedLines: { { frame: Frame, side: number, baseY: number, phase: number } } = {}
+for i = 1, 10 do
+	local side = if i % 2 == 0 then 1 else -1
+	local yFrac = 0.08 + ((i - 1) / 10) * 0.84
+	local line = Instance.new("Frame")
+	line.Name = "SpeedLine_" .. tostring(i)
+	line.AnchorPoint = Vector2.new(if side == -1 then 0 else 1, 0.5)
+	line.Position = UDim2.fromScale(if side == -1 then 0 else 1, yFrac)
+	line.Size = UDim2.new(0.08, 0, 0, 3)
+	line.BackgroundColor3 = Color3.fromRGB(165, 245, 255)
+	line.BackgroundTransparency = 1
+	line.BorderSizePixel = 0
+	line.Rotation = side * ((yFrac - 0.5) * 18)
+	line.Parent = speedLinesLayer
+	addCorner(line, 2)
+	local grad = Instance.new("UIGradient")
+	grad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, if side == -1 then 0 else 1),
+		NumberSequenceKeypoint.new(1, if side == -1 then 1 else 0),
+	})
+	grad.Parent = line
+	table.insert(speedLines, { frame = line, side = side, baseY = yFrac, phase = i * 1.1 })
+end
 
 -- Popup container
 local popupLayer = Instance.new("Frame")
@@ -279,22 +364,23 @@ popupLayer.ZIndex = 15
 popupLayer.Parent = screenGui
 
 --------------------------------------------------------------------------------
--- 1. TOP LIVE PROGRESS BAR (VIBRANT 5-ZONE GRADIENT)
+-- 1. TOP LIVE PROGRESS BAR (VIBRANT 5-ZONE GRADIENT + GLOSS)
 --------------------------------------------------------------------------------
 local progressContainer = Instance.new("Frame")
 progressContainer.Name = "ProgressContainer"
 progressContainer.AnchorPoint = Vector2.new(0.5, 0)
 progressContainer.Position = UDim2.new(0.5, 0, 0, 8)
-progressContainer.Size = UDim2.new(0.46, 0, 0, 50)
-progressContainer.BackgroundColor3 = Color3.fromRGB(14, 18, 30)
-progressContainer.BackgroundTransparency = 0.14
+progressContainer.Size = UDim2.new(0.46, 0, 0, 52)
+progressContainer.BackgroundColor3 = Color3.fromRGB(12, 18, 34)
+progressContainer.BackgroundTransparency = 0.10
 progressContainer.Parent = screenGui
-addCorner(progressContainer, 14)
-addStroke(progressContainer, Color3.fromRGB(70, 140, 225), 2, 0.25)
+addCorner(progressContainer, 15)
+addStroke(progressContainer, Color3.fromRGB(80, 175, 255), 2.2, 0.15)
+addGlossOverlay(progressContainer, 15)
 
 local sizeConstraint = Instance.new("UISizeConstraint")
 sizeConstraint.MinSize = Vector2.new(230, 44)
-sizeConstraint.MaxSize = Vector2.new(560, 54)
+sizeConstraint.MaxSize = Vector2.new(560, 56)
 sizeConstraint.Parent = progressContainer
 
 local progressHeader = Instance.new("TextLabel")
@@ -303,22 +389,23 @@ progressHeader.Size = UDim2.new(1, -20, 0, 18)
 progressHeader.Position = UDim2.new(0, 10, 0, 4)
 progressHeader.BackgroundTransparency = 1
 progressHeader.Text = "SPAWN  •  0% (0m / 1200m)  •  FINISH"
-progressHeader.TextColor3 = Color3.fromRGB(235, 245, 255)
+progressHeader.TextColor3 = Color3.fromRGB(240, 248, 255)
 progressHeader.Font = Enum.Font.FredokaOne
 progressHeader.TextScaled = true
+progressHeader.ZIndex = 3
 progressHeader.Parent = progressContainer
 
 local trackBar = Instance.new("Frame")
 trackBar.Name = "TrackBar"
 trackBar.AnchorPoint = Vector2.new(0.5, 0)
-trackBar.Position = UDim2.new(0.5, 0, 0, 27)
-trackBar.Size = UDim2.new(1, -28, 0, 12)
--- Pure white base so UIGradient displays true vibrant 5-zone colors without dark multiplication
+trackBar.Position = UDim2.new(0.5, 0, 0, 28)
+trackBar.Size = UDim2.new(1, -28, 0, 13)
 trackBar.BackgroundColor3 = Color3.new(1, 1, 1)
 trackBar.BorderSizePixel = 0
+trackBar.ZIndex = 3
 trackBar.Parent = progressContainer
-addCorner(trackBar, 6)
-addStroke(trackBar, Color3.fromRGB(18, 24, 40), 1.5, 0.2)
+addCorner(trackBar, 7)
+addStroke(trackBar, Color3.fromRGB(16, 22, 38), 1.8, 0.15)
 
 local trackGrad = Instance.new("UIGradient")
 trackGrad.Color = ColorSequence.new({
@@ -330,7 +417,6 @@ trackGrad.Color = ColorSequence.new({
 })
 trackGrad.Parent = trackBar
 
--- Subtle Safe Bunker notch markers along the bar
 for _, bZ in ipairs(BUNKER_Z_POSITIONS) do
 	local pct = math.clamp((-bZ) / TRACK_LENGTH, 0, 1)
 	local notch = Instance.new("Frame")
@@ -338,9 +424,9 @@ for _, bZ in ipairs(BUNKER_Z_POSITIONS) do
 	notch.Position = UDim2.new(pct, 0, 0.5, 0)
 	notch.Size = UDim2.new(0, 3, 1, 4)
 	notch.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-	notch.BackgroundTransparency = 0.15
+	notch.BackgroundTransparency = 0.12
 	notch.BorderSizePixel = 0
-	notch.ZIndex = 2
+	notch.ZIndex = 4
 	notch.Parent = trackBar
 	addCorner(notch, 2)
 end
@@ -349,9 +435,9 @@ local playerDot = Instance.new("Frame")
 playerDot.Name = "PlayerDot"
 playerDot.AnchorPoint = Vector2.new(0.5, 0.5)
 playerDot.Position = UDim2.new(0, 0, 0.5, 0)
-playerDot.Size = UDim2.new(0, 18, 0, 18)
-playerDot.BackgroundColor3 = Color3.fromRGB(55, 255, 120)
-playerDot.ZIndex = 5
+playerDot.Size = UDim2.new(0, 19, 0, 19)
+playerDot.BackgroundColor3 = Color3.fromRGB(55, 255, 125)
+playerDot.ZIndex = 6
 playerDot.Parent = trackBar
 addCorner(playerDot, 99)
 addStroke(playerDot, Color3.fromRGB(255, 255, 255), 2.5)
@@ -367,7 +453,7 @@ waveIcon.TextSize = 15
 waveIcon.Font = Enum.Font.FredokaOne
 waveIcon.TextColor3 = Color3.new(1, 1, 1)
 waveIcon.Visible = false
-waveIcon.ZIndex = 6
+waveIcon.ZIndex = 7
 waveIcon.Parent = trackBar
 addCorner(waveIcon, 99)
 local waveIconStroke = addStroke(waveIcon, Color3.fromRGB(220, 250, 255), 2)
@@ -378,15 +464,16 @@ local waveIconStroke = addStroke(waveIcon, Color3.fromRGB(220, 250, 255), 2)
 local warningBanner = Instance.new("Frame")
 warningBanner.Name = "TsunamiWarningBanner"
 warningBanner.AnchorPoint = Vector2.new(0.5, 0)
-warningBanner.Position = UDim2.new(0.5, 0, 0, 64)
+warningBanner.Position = UDim2.new(0.5, 0, 0, 66)
 warningBanner.Size = UDim2.new(0.42, 0, 0, 38)
 warningBanner.BackgroundColor3 = Color3.fromRGB(18, 28, 48)
-warningBanner.BackgroundTransparency = 0.1
+warningBanner.BackgroundTransparency = 0.08
 warningBanner.Visible = false
 warningBanner.ZIndex = 8
 warningBanner.Parent = screenGui
 addCorner(warningBanner, 12)
 local warningStroke = addStroke(warningBanner, Color3.fromRGB(0, 220, 255), 2.5)
+addGlossOverlay(warningBanner, 12)
 
 local warnConstraint = Instance.new("UISizeConstraint")
 warnConstraint.MinSize = Vector2.new(210, 30)
@@ -402,6 +489,7 @@ warningLabel.Text = "TSUNAMI INCOMING!"
 warningLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 warningLabel.Font = Enum.Font.FredokaOne
 warningLabel.TextScaled = true
+warningLabel.ZIndex = 9
 warningLabel.Parent = warningBanner
 
 local warnPadding = Instance.new("UIPadding")
@@ -410,19 +498,19 @@ warnPadding.PaddingBottom = UDim.new(0, 4)
 warnPadding.Parent = warningLabel
 
 --------------------------------------------------------------------------------
--- 3. STAT PANEL & RESPONSIVE ACTION PANEL (DESKTOP UNIFIED / MOBILE SPLIT)
+-- 3. STAT PANEL & RESPONSIVE ACTION PANEL (GLOSSY ARCADE CARDS)
 --------------------------------------------------------------------------------
 local leftPanel = Instance.new("Frame")
 leftPanel.Name = "StatPanel"
 leftPanel.AnchorPoint = Vector2.new(0, 0.5)
 leftPanel.Position = UDim2.new(0, 12, 0.54, 0)
-leftPanel.Size = UDim2.new(0, 214, 0, 0)
+leftPanel.Size = UDim2.new(0, 216, 0, 0)
 leftPanel.AutomaticSize = Enum.AutomaticSize.Y
-leftPanel.BackgroundColor3 = Color3.fromRGB(14, 18, 30)
-leftPanel.BackgroundTransparency = 0.12
+leftPanel.BackgroundColor3 = Color3.fromRGB(12, 18, 34)
+leftPanel.BackgroundTransparency = 0.10
 leftPanel.Parent = screenGui
-addCorner(leftPanel, 15)
-addStroke(leftPanel, Color3.fromRGB(70, 130, 220), 2, 0.25)
+addCorner(leftPanel, 16)
+addStroke(leftPanel, Color3.fromRGB(80, 165, 255), 2.2, 0.2)
 
 local leftPanelScale = Instance.new("UIScale")
 leftPanelScale.Scale = 1
@@ -442,19 +530,18 @@ panelLayout.SortOrder = Enum.SortOrder.LayoutOrder
 panelLayout.Padding = UDim.new(0, 7)
 panelLayout.Parent = leftPanel
 
--- Separate action container used on Touch / narrow screens so bottom-left thumbstick stays 100% clear
 local mobileActionPanel = Instance.new("Frame")
 mobileActionPanel.Name = "MobileActionPanel"
 mobileActionPanel.AnchorPoint = Vector2.new(1, 0)
 mobileActionPanel.Position = UDim2.new(1, -10, 0, 62)
-mobileActionPanel.Size = UDim2.new(0, 178, 0, 0)
+mobileActionPanel.Size = UDim2.new(0, 182, 0, 0)
 mobileActionPanel.AutomaticSize = Enum.AutomaticSize.Y
-mobileActionPanel.BackgroundColor3 = Color3.fromRGB(14, 18, 30)
-mobileActionPanel.BackgroundTransparency = 0.14
+mobileActionPanel.BackgroundColor3 = Color3.fromRGB(12, 18, 34)
+mobileActionPanel.BackgroundTransparency = 0.10
 mobileActionPanel.Visible = false
 mobileActionPanel.Parent = screenGui
-addCorner(mobileActionPanel, 14)
-addStroke(mobileActionPanel, Color3.fromRGB(70, 130, 220), 2, 0.25)
+addCorner(mobileActionPanel, 15)
+addStroke(mobileActionPanel, Color3.fromRGB(80, 165, 255), 2.2, 0.2)
 
 local mobileActionScale = Instance.new("UIScale")
 mobileActionScale.Scale = 0.85
@@ -474,15 +561,16 @@ mobileLayout.SortOrder = Enum.SortOrder.LayoutOrder
 mobileLayout.Padding = UDim.new(0, 6)
 mobileLayout.Parent = mobileActionPanel
 
-local function makeStatRow(order: number, labelText: string, accentColor: Color3): TextLabel
+local function makeStatRow(order: number, labelText: string, accentColor: Color3): (Frame, TextLabel)
 	local row = Instance.new("Frame")
 	row.LayoutOrder = order
-	row.Size = UDim2.new(1, 0, 0, 30)
-	row.BackgroundColor3 = Color3.fromRGB(22, 28, 46)
-	row.BackgroundTransparency = 0.15
+	row.Size = UDim2.new(1, 0, 0, 31)
+	row.BackgroundColor3 = Color3.fromRGB(22, 30, 52)
+	row.BackgroundTransparency = 0.12
 	row.Parent = leftPanel
-	addCorner(row, 8)
-	addStroke(row, accentColor, 1.4, 0.5)
+	addCorner(row, 9)
+	addStroke(row, accentColor, 1.5, 0.42)
+	addGlossOverlay(row, 9)
 
 	local lbl = Instance.new("TextLabel")
 	lbl.Size = UDim2.new(1, -14, 1, 0)
@@ -493,16 +581,16 @@ local function makeStatRow(order: number, labelText: string, accentColor: Color3
 	lbl.Font = Enum.Font.FredokaOne
 	lbl.TextSize = 16
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 2
 	lbl.Parent = row
-	return lbl
+	return row, lbl
 end
 
-local speedLabel = makeStatRow(1, "⚡ Speed: 0", Color3.fromRGB(85, 255, 195))
-local winsLabel = makeStatRow(2, "🏆 Wins: 0", Color3.fromRGB(255, 215, 65))
-local rebirthsLabel = makeStatRow(3, "🔄 Rebirths: 0", Color3.fromRGB(245, 115, 255))
-local multLabel = makeStatRow(4, "✨ Multiplier: x1", Color3.fromRGB(100, 225, 255))
+local speedRow, speedLabel = makeStatRow(1, "⚡ Speed: 0", Color3.fromRGB(85, 255, 195))
+local winsRow, winsLabel = makeStatRow(2, "🏆 Wins: 0", Color3.fromRGB(255, 215, 65))
+local rebirthsRow, rebirthsLabel = makeStatRow(3, "🔄 Rebirths: 0", Color3.fromRGB(245, 115, 255))
+local _multRow, multLabel = makeStatRow(4, "✨ Multiplier: x1", Color3.fromRGB(100, 225, 255))
 
--- Rebirth Button with built-in progress bar
 local rebirthBtn = Instance.new("TextButton")
 rebirthBtn.Name = "RebirthButton"
 rebirthBtn.LayoutOrder = 5
@@ -519,7 +607,7 @@ local rebirthFill = Instance.new("Frame")
 rebirthFill.Name = "ProgressFill"
 rebirthFill.Size = UDim2.new(0, 0, 1, 0)
 rebirthFill.BackgroundColor3 = Color3.fromRGB(35, 210, 110)
-rebirthFill.BackgroundTransparency = 0.55
+rebirthFill.BackgroundTransparency = 0.5
 rebirthFill.BorderSizePixel = 0
 rebirthFill.ZIndex = 1
 rebirthFill.Parent = rebirthBtn
@@ -537,7 +625,6 @@ rebirthBtnText.TextSize = 15
 rebirthBtnText.ZIndex = 2
 rebirthBtnText.Parent = rebirthBtn
 
--- Auto-Run Toggle Button
 local autoRunBtn = Instance.new("TextButton")
 autoRunBtn.Name = "AutoRunButton"
 autoRunBtn.LayoutOrder = 6
@@ -551,7 +638,6 @@ autoRunBtn.Parent = leftPanel
 addCorner(autoRunBtn, 10)
 local autoRunStroke = addStroke(autoRunBtn, Color3.fromRGB(90, 120, 170), 2)
 
--- Audio Mute Toggle Button
 local muteBtn = Instance.new("TextButton")
 muteBtn.Name = "MuteButton"
 muteBtn.LayoutOrder = 7
@@ -566,13 +652,111 @@ addCorner(muteBtn, 10)
 local muteStroke = addStroke(muteBtn, Color3.fromRGB(80, 130, 190), 1.8)
 
 --------------------------------------------------------------------------------
--- 3B. TOUCH AUTO-RUN STEER BAR (ONLY VISIBLE ON TOUCH WHEN AUTO-RUN IS ON)
+-- 3B. BOTTOM-CENTER SPEEDOMETER & BIOME BADGE + COMBO STREAK METER
 --------------------------------------------------------------------------------
+local speedoPill = Instance.new("Frame")
+speedoPill.Name = "SpeedometerPill"
+speedoPill.AnchorPoint = Vector2.new(0.5, 1)
+speedoPill.Position = UDim2.new(0.5, 0, 1, -12)
+speedoPill.Size = UDim2.new(0, 248, 0, 44)
+speedoPill.BackgroundColor3 = Color3.fromRGB(12, 18, 34)
+speedoPill.BackgroundTransparency = 0.14
+speedoPill.ZIndex = 7
+speedoPill.Parent = screenGui
+addCorner(speedoPill, 14)
+local speedoStroke = addStroke(speedoPill, Color3.fromRGB(65, 230, 175), 2, 0.25)
+addGlossOverlay(speedoPill, 14)
+
+local speedoScale = Instance.new("UIScale")
+speedoScale.Scale = 1
+speedoScale.Parent = speedoPill
+
+local speedoTopRow = Instance.new("Frame")
+speedoTopRow.Size = UDim2.new(1, -20, 0, 20)
+speedoTopRow.Position = UDim2.new(0, 10, 0, 4)
+speedoTopRow.BackgroundTransparency = 1
+speedoTopRow.ZIndex = 8
+speedoTopRow.Parent = speedoPill
+
+local biomeLabel = Instance.new("TextLabel")
+biomeLabel.Size = UDim2.new(0.55, 0, 1, 0)
+biomeLabel.BackgroundTransparency = 1
+biomeLabel.Text = "🏝️ SAFE ISLAND"
+biomeLabel.TextColor3 = Color3.fromRGB(95, 255, 175)
+biomeLabel.Font = Enum.Font.FredokaOne
+biomeLabel.TextScaled = true
+biomeLabel.TextXAlignment = Enum.TextXAlignment.Left
+biomeLabel.ZIndex = 8
+biomeLabel.Parent = speedoTopRow
+
+local velocityLabel = Instance.new("TextLabel")
+velocityLabel.Size = UDim2.new(0.45, 0, 1, 0)
+velocityLabel.Position = UDim2.new(0.55, 0, 0, 0)
+velocityLabel.BackgroundTransparency = 1
+velocityLabel.Text = "⚡ 16 SPD"
+velocityLabel.TextColor3 = Color3.fromRGB(240, 250, 255)
+velocityLabel.Font = Enum.Font.FredokaOne
+velocityLabel.TextScaled = true
+velocityLabel.TextXAlignment = Enum.TextXAlignment.Right
+velocityLabel.ZIndex = 8
+velocityLabel.Parent = speedoTopRow
+
+local speedBarBg = Instance.new("Frame")
+speedBarBg.Size = UDim2.new(1, -20, 0, 8)
+speedBarBg.Position = UDim2.new(0, 10, 0, 28)
+speedBarBg.BackgroundColor3 = Color3.fromRGB(26, 34, 54)
+speedBarBg.BorderSizePixel = 0
+speedBarBg.ZIndex = 8
+speedBarBg.Parent = speedoPill
+addCorner(speedBarBg, 4)
+
+local speedBarFill = Instance.new("Frame")
+speedBarFill.Size = UDim2.new(0.1, 0, 1, 0)
+speedBarFill.BackgroundColor3 = Color3.fromRGB(65, 255, 195)
+speedBarFill.BorderSizePixel = 0
+speedBarFill.ZIndex = 9
+speedBarFill.Parent = speedBarBg
+addCorner(speedBarFill, 4)
+
+-- Live Combo Streak Pill (pops above Speedometer when chaining orbs!)
+local comboPill = Instance.new("Frame")
+comboPill.Name = "ComboPill"
+comboPill.AnchorPoint = Vector2.new(0.5, 1)
+comboPill.Position = UDim2.new(0.5, 0, 1, -62)
+comboPill.Size = UDim2.new(0, 186, 0, 32)
+comboPill.BackgroundColor3 = Color3.fromRGB(255, 155, 20)
+comboPill.Visible = false
+comboPill.ZIndex = 10
+comboPill.Parent = screenGui
+addCorner(comboPill, 12)
+addStroke(comboPill, Color3.fromRGB(255, 245, 180), 2)
+
+local comboLabel = Instance.new("TextLabel")
+comboLabel.Size = UDim2.new(1, -12, 1, -6)
+comboLabel.Position = UDim2.new(0, 6, 0, 2)
+comboLabel.BackgroundTransparency = 1
+comboLabel.Text = "🔥 COMBO x2 (+20%)"
+comboLabel.TextColor3 = Color3.fromRGB(28, 16, 4)
+comboLabel.Font = Enum.Font.FredokaOne
+comboLabel.TextScaled = true
+comboLabel.ZIndex = 11
+comboLabel.Parent = comboPill
+
+local comboTimerBar = Instance.new("Frame")
+comboTimerBar.Size = UDim2.new(1, 0, 0, 4)
+comboTimerBar.Position = UDim2.new(0, 0, 1, -4)
+comboTimerBar.BackgroundColor3 = Color3.new(1, 1, 1)
+comboTimerBar.BorderSizePixel = 0
+comboTimerBar.ZIndex = 11
+comboTimerBar.Parent = comboPill
+addCorner(comboTimerBar, 2)
+
+-- Touch Auto-Run Steer Bar (only visible on Touch when Auto-Run is ON)
 local touchSteerBar = Instance.new("Frame")
 touchSteerBar.Name = "TouchAutoRunSteer"
 touchSteerBar.AnchorPoint = Vector2.new(0.5, 1)
-touchSteerBar.Position = UDim2.new(0.5, 0, 1, -18)
-touchSteerBar.Size = UDim2.new(0, 240, 0, 50)
+touchSteerBar.Position = UDim2.new(0.5, 0, 1, -64)
+touchSteerBar.Size = UDim2.new(0, 236, 0, 46)
 touchSteerBar.BackgroundColor3 = Color3.fromRGB(14, 18, 30)
 touchSteerBar.BackgroundTransparency = 0.2
 touchSteerBar.Visible = false
@@ -591,38 +775,26 @@ touchSteerLayout.Parent = touchSteerBar
 local function makeSteerPill(name: string, label: string, color: Color3, onState: (boolean) -> ()): TextButton
 	local b = Instance.new("TextButton")
 	b.Name = name
-	b.Size = UDim2.new(0, 70, 0, 38)
+	b.Size = UDim2.new(0, 68, 0, 34)
 	b.BackgroundColor3 = color
 	b.Text = label
 	b.TextColor3 = Color3.new(1, 1, 1)
 	b.Font = Enum.Font.FredokaOne
-	b.TextSize = 16
+	b.TextSize = 15
 	b.AutoButtonColor = true
 	b.Parent = touchSteerBar
 	addCorner(b, 10)
 	addStroke(b, Color3.fromRGB(255, 255, 255), 1.5, 0.4)
 
-	b.MouseButton1Down:Connect(function()
-		onState(true)
-	end)
-	b.MouseButton1Up:Connect(function()
-		onState(false)
-	end)
-	b.MouseLeave:Connect(function()
-		onState(false)
-	end)
+	b.MouseButton1Down:Connect(function() onState(true) end)
+	b.MouseButton1Up:Connect(function() onState(false) end)
+	b.MouseLeave:Connect(function() onState(false) end)
 	return b
 end
 
-makeSteerPill("SteerLeft", "◀ LEFT", Color3.fromRGB(0, 155, 225), function(down)
-	touchSteerLeft = down
-end)
-makeSteerPill("Brake", "🛑 STOP", Color3.fromRGB(210, 65, 85), function(down)
-	touchBrake = down
-end)
-makeSteerPill("SteerRight", "RIGHT ▶", Color3.fromRGB(0, 155, 225), function(down)
-	touchSteerRight = down
-end)
+makeSteerPill("SteerLeft", "◀ LEFT", Color3.fromRGB(0, 155, 225), function(down) touchSteerLeft = down end)
+makeSteerPill("Brake", "🛑 STOP", Color3.fromRGB(210, 65, 85), function(down) touchBrake = down end)
+makeSteerPill("SteerRight", "RIGHT ▶", Color3.fromRGB(0, 155, 225), function(down) touchSteerRight = down end)
 
 --------------------------------------------------------------------------------
 -- 4. CELEBRATION GOLDEN BANNER (SMOOTH BACKGROUND + TEXT + STROKE FADE)
@@ -709,17 +881,17 @@ local function showBanner(text: string, bgTop: Color3, bgBot: Color3, textColor:
 end
 
 --------------------------------------------------------------------------------
--- 5. FLOATING "+X ⚡" POPUPS & SCREEN FLASH
+-- 5. FLOATING DOPAMINE POPUPS & SCREEN FLASH
 --------------------------------------------------------------------------------
-local function spawnSpeedPopup(amount: number, color: Color3, big: boolean)
+local function spawnTextPopup(text: string, color: Color3, big: boolean)
 	local lbl = Instance.new("TextLabel")
 	lbl.AnchorPoint = Vector2.new(0.5, 0.5)
 	local randX = 0.5 + (math.random(-12, 12) / 100)
-	local randY = 0.58 + (math.random(-6, 6) / 100)
+	local randY = 0.56 + (math.random(-6, 6) / 100)
 	lbl.Position = UDim2.fromScale(randX, randY)
-	lbl.Size = if big then UDim2.new(0, 165, 0, 44) else UDim2.new(0, 118, 0, 32)
+	lbl.Size = if big then UDim2.new(0, 210, 0, 46) else UDim2.new(0, 126, 0, 32)
 	lbl.BackgroundTransparency = 1
-	lbl.Text = "+" .. formatNumber(amount) .. " ⚡"
+	lbl.Text = text
 	lbl.TextColor3 = color
 	lbl.Font = Enum.Font.FredokaOne
 	lbl.TextScaled = true
@@ -731,8 +903,8 @@ local function spawnSpeedPopup(amount: number, color: Color3, big: boolean)
 	stroke.Color = Color3.fromRGB(10, 14, 24)
 	stroke.Parent = lbl
 
-	local targetY = randY - (if big then 0.16 else 0.11)
-	local duration = if big then 0.9 else 0.68
+	local targetY = randY - (if big then 0.17 else 0.11)
+	local duration = if big then 0.92 else 0.68
 
 	local tween = TweenService:Create(
 		lbl,
@@ -766,7 +938,7 @@ local function triggerScreenFlash(color: Color3)
 end
 
 --------------------------------------------------------------------------------
--- RESPONSIVE LAYOUT & INPUT PROMPT UPDATER (DESKTOP / MOBILE / GAMEPAD)
+-- RESPONSIVE LAYOUT & INPUT PROMPT UPDATER
 --------------------------------------------------------------------------------
 local function updateActionButtonLabels()
 	local pref = getPreferredInput()
@@ -817,15 +989,12 @@ local function applyResponsiveLayout()
 	local isCompact = isTouch or vp.X < 820 or vp.Y < 500
 
 	if isCompact then
-		-- Split StatPanel (top-left) and MobileActionPanel (top-right) so bottom-left Thumbstick,
-		-- bottom-right Jump button, and center lane stay completely unobstructed
 		rebirthBtn.Parent = mobileActionPanel
 		autoRunBtn.Parent = mobileActionPanel
 		muteBtn.Parent = mobileActionPanel
 		mobileActionPanel.Visible = true
 
 		if isPortrait then
-			-- Portrait phone: full-width Progress + Warning at top; compact stats & actions below them
 			progressContainer.Size = UDim2.new(0.92, 0, 0, 46)
 			progressContainer.Position = UDim2.new(0.5, 0, 0, 6)
 			warningBanner.Size = UDim2.new(0.90, 0, 0, 32)
@@ -841,8 +1010,11 @@ local function applyResponsiveLayout()
 			mobileActionPanel.Position = UDim2.new(1, -8, 0, 96)
 			mobileActionPanel.Size = UDim2.new(0, 178, 0, 0)
 			mobileActionScale.Scale = sideScale
+
+			-- Keep Speedometer cleanly centered above bottom thumbstick/jump area in Portrait
+			speedoPill.Position = UDim2.new(0.5, 0, 1, -14)
+			speedoScale.Scale = 0.78
 		else
-			-- Landscape phone / compact window: top-center Progress & Warning, top-left Stats, top-right Actions
 			progressContainer.Size = UDim2.new(0.44, 0, 0, 44)
 			progressContainer.Position = UDim2.new(0.5, 0, 0, 6)
 			warningBanner.Size = UDim2.new(0.42, 0, 0, 30)
@@ -858,24 +1030,29 @@ local function applyResponsiveLayout()
 			mobileActionPanel.Position = UDim2.new(1, -10, 0, 8)
 			mobileActionPanel.Size = UDim2.new(0, 184, 0, 0)
 			mobileActionScale.Scale = sideScale
+
+			speedoPill.Position = UDim2.new(0.5, 0, 1, -10)
+			speedoScale.Scale = 0.84
 		end
 	else
-		-- Desktop / Large Tablet: clean unified left panel scaled safely below top banners
 		rebirthBtn.Parent = leftPanel
 		autoRunBtn.Parent = leftPanel
 		muteBtn.Parent = leftPanel
 		mobileActionPanel.Visible = false
 
-		progressContainer.Size = UDim2.new(0.46, 0, 0, 50)
+		progressContainer.Size = UDim2.new(0.46, 0, 0, 52)
 		progressContainer.Position = UDim2.new(0.5, 0, 0, 8)
 		warningBanner.Size = UDim2.new(0.42, 0, 0, 38)
-		warningBanner.Position = UDim2.new(0.5, 0, 0, 64)
+		warningBanner.Position = UDim2.new(0.5, 0, 0, 66)
 
-		local scale = math.clamp(math.min(vp.X / 1150, vp.Y / 680), 0.72, 1.0)
+		local scale = math.clamp(math.min(vp.X / 1150, vp.Y / 680), 0.74, 1.0)
 		leftPanel.AnchorPoint = Vector2.new(0, 0.5)
 		leftPanel.Position = UDim2.new(0, 14, 0.55, 0)
-		leftPanel.Size = UDim2.new(0, 214, 0, 0)
+		leftPanel.Size = UDim2.new(0, 216, 0, 0)
 		leftPanelScale.Scale = scale
+
+		speedoPill.Position = UDim2.new(0.5, 0, 1, -14)
+		speedoScale.Scale = 1.0
 	end
 
 	updateActionButtonLabels()
@@ -949,7 +1126,7 @@ speedStat.Changed:Connect(function(newVal: number)
 	refreshStatsUI()
 
 	if delta > 0 then
-		-- Subtract known orb pickup amounts so passive speed popups stay accurate even under lag
+		popScale(speedRow)
 		if expectedOrbGain > 0 then
 			local consumed = math.min(delta, expectedOrbGain)
 			expectedOrbGain -= consumed
@@ -959,21 +1136,27 @@ speedStat.Changed:Connect(function(newVal: number)
 			passivePopupAccum += delta
 			local threshold = math.max(3, 3 * (1 + rebirthsStat.Value))
 			if passivePopupAccum >= threshold then
-				spawnSpeedPopup(passivePopupAccum, Color3.fromRGB(115, 255, 200), false)
+				spawnTextPopup("+" .. formatNumber(passivePopupAccum) .. " ⚡", Color3.fromRGB(115, 255, 200), false)
 				passivePopupAccum = 0
 			end
 		end
 	end
 end)
 
-winsStat.Changed:Connect(refreshStatsUI)
-rebirthsStat.Changed:Connect(refreshStatsUI)
+winsStat.Changed:Connect(function()
+	refreshStatsUI()
+	popScale(winsRow)
+end)
+
+rebirthsStat.Changed:Connect(function()
+	refreshStatsUI()
+	popScale(rebirthsRow)
+end)
 
 rebirthBtn.MouseButton1Click:Connect(tryRebirth)
 autoRunBtn.MouseButton1Click:Connect(toggleAutoRun)
 muteBtn.MouseButton1Click:Connect(toggleMute)
 
--- Hook ViewportSize & PreferredInput changes
 local function bindCameraViewport(cam: Camera?)
 	if cam then
 		cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyResponsiveLayout)
@@ -995,7 +1178,7 @@ applyResponsiveLayout()
 refreshStatsUI()
 
 --------------------------------------------------------------------------------
--- CROSS-PLATFORM INPUT ACTION SYSTEM (InputContext + InputAction + InputBinding)
+-- CROSS-PLATFORM INPUT ACTION SYSTEM
 --------------------------------------------------------------------------------
 local steerInputAction: InputAction? = nil
 
@@ -1014,7 +1197,6 @@ do
 		inputContext.Sink = false
 		inputContext.Parent = playerScripts
 
-		-- 1. Direction2D Auto-Run Steering & Braking (Keyboard WASD, Arrows, Gamepad Thumbstick1)
 		local steerAction = Instance.new("InputAction")
 		steerAction.Name = "AutoRunSteer"
 		steerAction.Type = Enum.InputActionType.Direction2D
@@ -1043,12 +1225,10 @@ do
 
 		steerInputAction = steerAction
 
-		-- 2. Toggle Auto-Run (R on Keyboard, ButtonX on Gamepad)
 		local autoRunAction = Instance.new("InputAction")
 		autoRunAction.Name = "ToggleAutoRun"
 		autoRunAction.Type = Enum.InputActionType.Bool
 		autoRunAction.Parent = inputContext
-
 		local arKb = Instance.new("InputBinding")
 		arKb.KeyCode = Enum.KeyCode.R
 		arKb.Parent = autoRunAction
@@ -1057,12 +1237,10 @@ do
 		arGp.Parent = autoRunAction
 		autoRunAction.Pressed:Connect(toggleAutoRun)
 
-		-- 3. Trigger Rebirth (E on Keyboard, ButtonY on Gamepad)
 		local rebirthAction = Instance.new("InputAction")
 		rebirthAction.Name = "TriggerRebirth"
 		rebirthAction.Type = Enum.InputActionType.Bool
 		rebirthAction.Parent = inputContext
-
 		local rbKb = Instance.new("InputBinding")
 		rbKb.KeyCode = Enum.KeyCode.E
 		rbKb.Parent = rebirthAction
@@ -1071,12 +1249,10 @@ do
 		rbGp.Parent = rebirthAction
 		rebirthAction.Pressed:Connect(tryRebirth)
 
-		-- 4. Toggle Mute (M on Keyboard)
 		local muteAction = Instance.new("InputAction")
 		muteAction.Name = "ToggleMute"
 		muteAction.Type = Enum.InputActionType.Bool
 		muteAction.Parent = inputContext
-
 		local mtKb = Instance.new("InputBinding")
 		mtKb.KeyCode = Enum.KeyCode.M
 		mtKb.Parent = muteAction
@@ -1097,20 +1273,45 @@ GameEvent.OnClientEvent:Connect(function(eventType: string, payload: { [string]:
 	if eventType == "OrbCollected" then
 		local amount = (data.amount :: number?) or 5
 		local baseValue = (data.baseValue :: number?) or 5
+		local isSuper = (data.isSuper :: boolean?) == true
+		local combo = (data.combo :: number?) or 1
+		local window = (data.comboWindow :: number?) or 3.0
 		local color = (data.color :: Color3?) or Color3.fromRGB(85, 255, 195)
 		local orbId = data.orbId :: number?
 		local respawnTime = (data.respawnTime :: number?) or 7
 
 		expectedOrbGain += amount
-		spawnSpeedPopup(amount, color, true)
+		comboCount = combo
+		comboDuration = window
+		comboExpiresAt = os.clock() + window
 
-		local pitch = if baseValue >= 40 then 1.22 elseif baseValue >= 15 then 1.08 else 0.96
-		playSfx("OrbCollect", pitch)
+		local prefix = if isSuper then "★ SUPER +" else "+"
+		spawnTextPopup(prefix .. formatNumber(amount) .. " ⚡", color, true)
+
+		if combo >= 2 then
+			local bonusPct = (combo - 1) * 20
+			comboLabel.Text = string.format("🔥 COMBO x%d (+%d%%)", combo, bonusPct)
+			comboPill.Visible = true
+			popScale(comboPill)
+		end
+
+		local pitch = (if isSuper then 1.25 elseif baseValue >= 40 then 1.18 elseif baseValue >= 15 then 1.06 else 0.94) + (combo - 1) * 0.06
+		playSfx("OrbCollect", math.min(pitch, 1.55))
 
 		if orbId then
 			hiddenOrbs[orbId] = os.clock() + respawnTime
 			setLocalOrbVisible(orbId, false)
 		end
+
+	elseif eventType == "TurboBoost" then
+		local dur = (data.duration :: number?) or 2.2
+		local amount = (data.amount :: number?) or 10
+		local color = (data.color :: Color3?) or Color3.fromRGB(0, 245, 255)
+		expectedOrbGain += amount
+		turboBoostUntil = os.clock() + dur
+		triggerScreenFlash(Color3.fromRGB(60, 240, 255))
+		playSfx("TurboBoost", 1.05)
+		spawnTextPopup("🚀 TURBO! +" .. formatNumber(amount) .. " ⚡", color, true)
 
 	elseif eventType == "TsunamiWarning" then
 		isWaveWarning = true
@@ -1145,11 +1346,13 @@ GameEvent.OnClientEvent:Connect(function(eventType: string, payload: { [string]:
 	elseif eventType == "TsunamiHit" then
 		local waveColor = (data.waveColor :: Color3?) or Color3.fromRGB(0, 175, 255)
 		local recoveryTime = (data.recoveryTime :: number?) or 1.2
+		comboCount = 0
+		comboPill.Visible = false
+		turboBoostUntil = 0
 		triggerScreenFlash(waveColor)
 		hitShakeTime = 0.75
 		playSfx("WaveHit", 1.0)
 
-		-- Single-source client-side knockback impulse (zero latency, no server double-impulse)
 		local char = localPlayer.Character
 		if char then
 			local hrp = char:FindFirstChild("HumanoidRootPart") :: BasePart?
@@ -1172,7 +1375,7 @@ GameEvent.OnClientEvent:Connect(function(eventType: string, payload: { [string]:
 		triggerScreenFlash(Color3.fromRGB(255, 225, 70))
 		playSfx("WinFanfare", 1.0)
 		showBanner(
-			"🏆 FINISH! +" .. tostring(winsGained) .. (if winsGained == 1 then " WIN!" else " WINS!"),
+			"🏆 VICTORY! +" .. tostring(winsGained) .. (if winsGained == 1 then " WIN!" else " WINS!"),
 			Color3.fromRGB(255, 235, 95),
 			Color3.fromRGB(245, 160, 15),
 			Color3.fromRGB(30, 18, 4),
@@ -1198,7 +1401,7 @@ GameEvent.OnClientEvent:Connect(function(eventType: string, payload: { [string]:
 		local zoneColor = (data.zoneColor :: Color3?) or Color3.fromRGB(0, 215, 255)
 		if zoneName ~= "" then
 			showBanner(
-				"⚡ ENTERING " .. zoneName .. "!",
+				zoneName .. "!",
 				zoneColor:Lerp(Color3.new(1, 1, 1), 0.2),
 				zoneColor:Lerp(Color3.new(0, 0, 0), 0.15),
 				Color3.fromRGB(14, 18, 30),
@@ -1209,7 +1412,7 @@ GameEvent.OnClientEvent:Connect(function(eventType: string, payload: { [string]:
 end)
 
 --------------------------------------------------------------------------------
--- MAIN CLIENT RENDER LOOP (HUD, ORB COOLDOWNS, AUTO-RUN, AUDIO ROAR, FOV, SHAKE)
+-- MAIN CLIENT RENDER LOOP
 --------------------------------------------------------------------------------
 RunService.Heartbeat:Connect(function(dt: number)
 	local now = os.clock()
@@ -1218,7 +1421,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	local humanoid = if char then char:FindFirstChildOfClass("Humanoid") else nil
 	local camera = workspace.CurrentCamera
 
-	-- Restore locally hidden per-player orbs when their cooldown finishes
+	-- Restore locally hidden per-player orbs
 	for orbId, restoreAt in pairs(hiddenOrbs) do
 		if now >= restoreAt then
 			hiddenOrbs[orbId] = nil
@@ -1226,7 +1429,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 		end
 	end
 
-	-- Sync live tsunami state from workspace attributes (covers join-mid-wave cleanly)
+	-- Sync live tsunami state
 	local attrActive = workspace:GetAttribute("TsunamiActive") == true
 	local attrZ = workspace:GetAttribute("TsunamiZ")
 	if attrActive and typeof(attrZ) == "number" then
@@ -1250,13 +1453,42 @@ RunService.Heartbeat:Connect(function(dt: number)
 		stopSfx("WaveRoar")
 	end
 
-	-- 1. Update Progress Bar & Player Dot
+	-- 1. Update Progress Bar, Biome Pill & Live Speedometer
 	local playerPos = if hrp then hrp.Position else Vector3.new(0, 22, 15)
 	local distMeters = math.clamp(math.floor(-playerPos.Z), 0, TRACK_LENGTH)
 	local progressPct = math.clamp((-playerPos.Z) / TRACK_LENGTH, 0, 1)
 
 	playerDot.Position = UDim2.new(progressPct, 0, 0.5, 0)
 	progressHeader.Text = string.format("SPAWN  •  %d%% (%dm / %dm)  •  FINISH", math.floor(progressPct * 100), distMeters, TRACK_LENGTH)
+
+	local bLabel, bColor = getBiomeForZ(playerPos.Z)
+	biomeLabel.Text = bLabel
+	biomeLabel.TextColor3 = bColor
+
+	local ws = if humanoid then humanoid.WalkSpeed else 16
+	local isTurbo = now < turboBoostUntil
+	velocityLabel.Text = (if isTurbo then "🚀 " else "⚡ ") .. tostring(math.floor(ws + 0.5)) .. " SPD"
+	velocityLabel.TextColor3 = if isTurbo then Color3.fromRGB(90, 250, 255) else Color3.fromRGB(240, 250, 255)
+	local speedPct = math.clamp((ws - 16) / (190 - 16), 0.06, 1)
+	speedBarFill.Size = UDim2.new(speedPct, 0, 1, 0)
+	local barColor = if isTurbo
+		then Color3.fromRGB(0, 250, 255)
+		elseif speedPct > 0.75 then Color3.fromRGB(255, 65, 115)
+		elseif speedPct > 0.45 then Color3.fromRGB(255, 205, 45)
+		else bColor
+	speedBarFill.BackgroundColor3 = barColor
+	speedoStroke.Color = barColor
+
+	-- Update Combo Streak countdown bar
+	if comboCount >= 2 then
+		local remain = comboExpiresAt - now
+		if remain <= 0 then
+			comboCount = 0
+			comboPill.Visible = false
+		else
+			comboTimerBar.Size = UDim2.new(math.clamp(remain / math.max(0.1, comboDuration), 0, 1), 0, 0, 4)
+		end
+	end
 
 	-- 2. Update Tsunami Icon, Warning Banner & Proximity Wave Roar Audio
 	local roarPlayer = audioPlayers["WaveRoar"]
@@ -1285,7 +1517,6 @@ RunService.Heartbeat:Connect(function(dt: number)
 			warningLabel.Text = string.format("🌊 %s APPROACHING! (%dm)", activeWaveName, math.floor(distToWave))
 		end
 
-		-- Smooth proximity ocean wave roar via Audio API
 		if roarPlayer and not isMuted then
 			local proximity = math.clamp(1 - (distToWave / 240), 0, 1)
 			local targetVol = (proximity ^ 1.4) * 0.62
@@ -1308,7 +1539,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 		rebirthBtnStroke.Color = Color3.fromRGB(90, 255, 155):Lerp(Color3.new(1, 1, 1), p * 0.6)
 	end
 
-	-- 3. Cross-Platform Auto-Run via Input Action System (+ Touch steer pills)
+	-- 3. Cross-Platform Auto-Run
 	if autoRunEnabled and humanoid and humanoid.Health > 0 and not humanoid.PlatformStand then
 		local steerX = 0
 		local brakeActive = touchBrake
@@ -1339,12 +1570,27 @@ RunService.Heartbeat:Connect(function(dt: number)
 		end
 	end
 
-	-- 4. Dynamic Camera FOV (70 to 94 based on WalkSpeed)
+	-- 4. Dynamic Camera FOV (70 to 100 during Turbo!) + Screen-Edge Speed Lines
 	if camera and humanoid then
-		local ws = humanoid.WalkSpeed
 		local fovAlpha = math.clamp((ws - 16) / (165 - 16), 0, 1)
-		local targetFov = 70 + fovAlpha * 24
+		local targetFov = 70 + fovAlpha * 24 + (if isTurbo then 8 else 0)
 		camera.FieldOfView = camera.FieldOfView + (targetFov - camera.FieldOfView) * math.min(1, dt * 8)
+
+		local lineIntensity = if isTurbo then 0.85 else math.clamp((ws - 65) / 95, 0, 0.65)
+		local moving = if hrp then (hrp.AssemblyLinearVelocity.Magnitude > 18) else false
+		if not moving then
+			lineIntensity = 0
+		end
+		for _, sl in ipairs(speedLines) do
+			if lineIntensity > 0.02 then
+				local flicker = 0.6 + 0.4 * math.sin(now * 28 + sl.phase)
+				sl.frame.BackgroundTransparency = 1 - (lineIntensity * flicker * 0.65)
+				sl.frame.Size = UDim2.new(0.05 + lineIntensity * 0.08 * flicker, 0, 0, 3)
+				sl.frame.BackgroundColor3 = if isTurbo then Color3.fromRGB(90, 250, 255) else Color3.fromRGB(220, 248, 255)
+			else
+				sl.frame.BackgroundTransparency = 1
+			end
+		end
 	end
 
 	-- 5. Subtle Camera Shake intensifying within 140 studs of Tsunami (+ hit punch)
